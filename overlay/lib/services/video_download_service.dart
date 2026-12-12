@@ -921,23 +921,26 @@ class VideoDownloadService {
           payload['context'] = context;
         }
       }
+      final requestHeaders = <String, String>{
+        ...headersForClient(client),
+        'Content-Type': 'application/json',
+        'Origin': 'https://www.youtube.com',
+        'Sec-Fetch-Mode': 'navigate',
+      };
+      if (clientContext is Map) {
+        final name = clientContext['clientName'];
+        if (name != null) {
+          requestHeaders['X-Youtube-Client-Name'] = name.toString();
+        }
+        final version = clientContext['clientVersion'];
+        if (version != null) {
+          requestHeaders['X-Youtube-Client-Version'] = version.toString();
+        }
+      }
       final response = await http
           .post(
             Uri.parse(client.apiUrl),
-            headers: {
-              ...headersForClient(client),
-              'Content-Type': 'application/json',
-              'Origin': 'https://www.youtube.com',
-              'Sec-Fetch-Mode': 'navigate',
-              if (clientContext is Map &&
-                  clientContext['clientName'] != null)
-                'X-Youtube-Client-Name':
-                    clientContext['clientName'].toString(),
-              if (clientContext is Map &&
-                  clientContext['clientVersion'] != null)
-                'X-Youtube-Client-Version':
-                    clientContext['clientVersion'].toString(),
-            },
+            headers: requestHeaders,
             body: jsonEncode({
               ...payload,
               'videoId': videoId,
@@ -957,9 +960,17 @@ class VideoDownloadService {
           ? extractHlsManifestUrl(decoded)
           : null;
       if (manifestUrl == null) {
-        final status = decoded is Map
-            ? (decoded['playabilityStatus'] as Map?)?['status']
-            : null;
+        // Explicit extraction: the one-liner ternary with a
+        // null-aware index in the then-branch
+        // (`decoded is Map ? (x as Map?)?['status'] : null`) is a
+        // parse ambiguity in Dart and fails compilation.
+        Object? status;
+        if (decoded is Map) {
+          final playability = decoded['playabilityStatus'];
+          if (playability is Map) {
+            status = playability['status'];
+          }
+        }
         errors.add('$clientName HLS: no manifest'
             '${status == null ? '' : ' ($status)'}');
         logger.log('iOS HLS via $clientName for $videoId: '
