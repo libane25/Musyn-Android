@@ -1137,7 +1137,9 @@ class _SearchPageState extends State<SearchPage> {
               return ValueListenableBuilder<List<DownloadedVideo>>(
                 valueListenable: service.downloaded,
                 builder: (context, downloaded, _) {
-                  final isSaved = downloaded.any((v) => v.id == video.id);
+                  final isSaved = downloaded.any(
+                    (v) => v.id == video.id && !v.isAudio,
+                  );
                   final state = active[video.id];
                   return CupertinoButton(
                     padding: EdgeInsets.zero,
