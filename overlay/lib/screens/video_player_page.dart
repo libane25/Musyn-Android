@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
@@ -10,9 +11,9 @@ import 'package:musyn/theme/app_themes.dart';
 import 'package:musyn/utilities/flutter_toast.dart';
 import 'package:video_player/video_player.dart';
 
-/// Plays one YouTube video, streamed or from the offline download when one
-/// exists. Music playback is paused as soon as the video starts so the two
-/// never play over each other.
+/// Plays one YouTube video, streamed directly from YouTube's CDN or from
+/// the offline download when one exists. Music playback is paused as soon
+/// as the video starts so the two never play over each other.
 class VideoPlayerPage extends StatefulWidget {
   const VideoPlayerPage({super.key, required this.video, this.downloaded});
 
@@ -65,36 +66,18 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
       await _service.load();
       final downloaded =
           widget.downloaded ?? _service.downloadedVideo(widget.video.id);
-      VideoPlayerController controller;
+      File? offlineFile;
       if (downloaded != null) {
         final file = await _service.fileFor(downloaded);
-        if (await file.exists()) {
-          controller = VideoPlayerController.file(file);
-          _offline = true;
-          _qualityLabel = downloaded.qualityLabel.isEmpty
-              ? null
-              : downloaded.qualityLabel;
-        } else {
-          controller = await _streamingController();
-        }
-      } else {
-        controller = await _streamingController();
+        if (await file.exists()) offlineFile = file;
       }
-      await controller.initialize();
-      if (!mounted || token != _loadToken) {
-        await controller.dispose();
-        return;
-      }
-      final previous = _controller;
-      previous?.removeListener(_onControllerChanged);
-      if (previous != null) unawaited(previous.dispose());
-      _controller = controller..addListener(_onControllerChanged);
+      if (!mounted || token != _loadToken) return;
       // Never let music and video audio overlap.
       if (isAudioHandlerInitialized) unawaited(audioHandler.pause());
-      await controller.play();
-      if (mounted && token == _loadToken) {
-        setState(() => _loading = false);
-        _scheduleHideControls();
+      if (offlineFile != null && downloaded != null) {
+        await _loadOffline(offlineFile, downloaded, token);
+      } else {
+        await _loadStreaming(token);
       }
     } catch (error, stackTrace) {
       logger.log(
@@ -113,17 +96,65 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
     }
   }
 
-  Future<VideoPlayerController> _streamingController() async {
+  Future<void> _loadOffline(
+    File file,
+    DownloadedVideo downloaded,
+    int token,
+  ) async {
+    final controller = VideoPlayerController.file(file);
+    await controller.initialize();
+    if (!mounted || token != _loadToken) {
+      await controller.dispose();
+      return;
+    }
+    final previous = _controller;
+    previous?.removeListener(_onControllerChanged);
+    if (previous != null) unawaited(previous.dispose());
+    _controller = controller..addListener(_onControllerChanged);
+    _offline = true;
+    _qualityLabel = downloaded.qualityLabel.isEmpty
+        ? null
+        : downloaded.qualityLabel;
+    await controller.play();
+    if (mounted && token == _loadToken) {
+      setState(() => _loading = false);
+      _scheduleHideControls();
+    }
+  }
+
+  Future<void> _loadStreaming(int token) async {
     final resolved = await _service.resolveStream(
       widget.video.id,
       forDownload: false,
     );
-    _offline = false;
-    _qualityLabel = resolved.option.qualityLabel;
-    return VideoPlayerController.networkUrl(
+    if (!mounted || token != _loadToken) return;
+    final controller = VideoPlayerController.networkUrl(
       resolved.option.url,
       httpHeaders: resolved.headers,
     );
+    try {
+      await controller.initialize();
+    } catch (_) {
+      await controller.dispose();
+      rethrow;
+    }
+    if (!mounted || token != _loadToken) {
+      await controller.dispose();
+      return;
+    }
+    final previous = _controller;
+    previous?.removeListener(_onControllerChanged);
+    if (previous != null) unawaited(previous.dispose());
+    _controller = controller..addListener(_onControllerChanged);
+    _offline = false;
+    _qualityLabel = resolved.option.qualityLabel.isEmpty
+        ? null
+        : resolved.option.qualityLabel;
+    await controller.play();
+    if (mounted && token == _loadToken) {
+      setState(() => _loading = false);
+      _scheduleHideControls();
+    }
   }
 
   void _onControllerChanged() {
