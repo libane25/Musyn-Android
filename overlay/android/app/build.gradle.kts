@@ -13,6 +13,7 @@ configure<ApplicationExtension> {
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -21,8 +22,8 @@ configure<ApplicationExtension> {
         applicationId = "com.vorynlabs.musyn"
         minSdk = flutter.minSdkVersion
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.4.2"
+        versionCode = 23
+        versionName = "0.4.3"
     }
 
     buildTypes {
@@ -46,4 +47,5 @@ flutter {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }
