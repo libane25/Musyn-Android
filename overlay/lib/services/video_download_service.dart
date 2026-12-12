@@ -96,6 +96,96 @@ class ResolvedVideoStream {
   final YoutubeApiClient? client;
 }
 
+/// One choice in the download options sheet: a resolved stream plus how
+/// to present it. [kind] is [DownloadedVideo.kindVideo] or
+/// [DownloadedVideo.kindAudio].
+class VideoDownloadOption {
+  const VideoDownloadOption({
+    required this.kind,
+    required this.label,
+    required this.resolved,
+  });
+
+  final String kind;
+
+  /// e.g. `Video · 720p MP4` or `Audio · M4A 128 kbps`.
+  final String label;
+  final ResolvedVideoStream resolved;
+
+  bool get isAudio => kind == DownloadedVideo.kindAudio;
+}
+
+/// Byte range for one chunk of a ranged download: [start] inclusive,
+/// [end] inclusive, or null for "to the end of the file".
+typedef DownloadChunkRange = ({int start, int? end});
+
+/// Plans the next ranged-download chunk. Returns null when [offset] is at
+/// or past [totalBytes] (download complete). Pure, for unit tests.
+DownloadChunkRange? planDownloadChunk(
+  int offset, {
+  int? totalBytes,
+  int chunkBytes = 8 * 1024 * 1024,
+}) {
+  if (totalBytes != null && offset >= totalBytes) return null;
+  var end = offset + chunkBytes - 1;
+  if (totalBytes != null && end >= totalBytes) end = totalBytes - 1;
+  return (start: offset, end: end);
+}
+
+/// Total size parsed from a `Content-Range: bytes 0-1023/123456` header.
+/// Returns null when absent or the total is `*`.
+int? parseContentRangeTotal(String? header) {
+  if (header == null) return null;
+  final match = RegExp(r'/\s*(\d+)\s*$').firstMatch(header);
+  return match == null ? null : int.tryParse(match.group(1)!);
+}
+
+/// Normalizes an audio format suffix/name to a file extension, preferring
+/// `m4a` for MP4 audio (what players and the user expect).
+String normalizeAudioContainer(String? formatSuffix, String? formatName) {
+  for (final raw in [formatSuffix, formatName]) {
+    if (raw == null) continue;
+    final value = raw.toLowerCase().replaceAll('.', '').trim();
+    if (value.isEmpty) continue;
+    if (value.contains('m4a') ||
+        value.contains('mp4') ||
+        value.contains('mpeg') ||
+        value.contains('aac')) {
+      return 'm4a';
+    }
+    if (value.contains('webm') || value.contains('opus')) return 'webm';
+    if (value.contains('mp3')) return 'mp3';
+    final cleaned = value.replaceAll(RegExp(r'[^a-z0-9]'), '');
+    if (cleaned.isNotEmpty) return cleaned;
+  }
+  return 'm4a';
+}
+
+/// Sorts download options for the sheet: videos first (MP4 before other
+/// containers at the same height, highest first), then audio (M4A first,
+/// highest bitrate first). Pure, for unit tests.
+List<VideoDownloadOption> sortDownloadOptions(
+  List<VideoDownloadOption> options,
+) {
+  final sorted = [...options];
+  sorted.sort((a, b) {
+    if (a.isAudio != b.isAudio) return a.isAudio ? 1 : -1;
+    final ao = a.resolved.option;
+    final bo = b.resolved.option;
+    if (!a.isAudio) {
+      final byHeight = bo.height.compareTo(ao.height);
+      if (byHeight != 0) return byHeight;
+      if (ao.isMp4 != bo.isMp4) return ao.isMp4 ? -1 : 1;
+      return bo.bitrateKbps.compareTo(ao.bitrateKbps);
+    }
+    final aM4a = ao.container == 'm4a';
+    final bM4a = bo.container == 'm4a';
+    if (aM4a != bM4a) return aM4a ? -1 : 1;
+    return bo.bitrateKbps.compareTo(ao.bitrateKbps);
+  });
+  return sorted;
+}
+
 /// Height in pixels parsed from a NewPipeExtractor resolution label such
 /// as `720p60` or `360p`. Returns 0 when the label has no leading number.
 int parseVideoResolutionHeight(String? resolution) {
@@ -227,7 +317,11 @@ class DownloadedVideo {
     required this.downloadedAtMs,
     this.durationSeconds,
     this.qualityLabel = '',
+    this.kind = kindVideo,
   });
+
+  static const String kindVideo = 'video';
+  static const String kindAudio = 'audio';
 
   factory DownloadedVideo.fromJson(Map<String, dynamic> json) =>
       DownloadedVideo(
@@ -240,6 +334,8 @@ class DownloadedVideo {
         downloadedAtMs: (json['downloadedAtMs'] as num?)?.toInt() ?? 0,
         durationSeconds: (json['durationSeconds'] as num?)?.toInt(),
         qualityLabel: json['qualityLabel']?.toString() ?? '',
+        // Registries written before audio downloads existed have no kind.
+        kind: json['kind']?.toString() == kindAudio ? kindAudio : kindVideo,
       );
 
   final String id;
@@ -254,6 +350,11 @@ class DownloadedVideo {
   final int downloadedAtMs;
   final int? durationSeconds;
   final String qualityLabel;
+
+  /// [kindVideo] or [kindAudio]. A video can have one download of each.
+  final String kind;
+
+  bool get isAudio => kind == kindAudio;
 
   MusynVideo get asVideo => MusynVideo(
     id: id,
@@ -273,6 +374,7 @@ class DownloadedVideo {
     'downloadedAtMs': downloadedAtMs,
     'durationSeconds': durationSeconds,
     'qualityLabel': qualityLabel,
+    'kind': kind,
   };
 }
 
@@ -345,14 +447,25 @@ class VideoDownloadService {
   Future<File> fileFor(DownloadedVideo video) async =>
       File('${(await videosDirectory()).path}/${video.fileName}');
 
-  bool isDownloaded(String videoId) =>
-      downloaded.value.any((v) => v.id == videoId);
+  bool isDownloaded(String videoId, {String? kind}) => downloaded.value.any(
+    (v) => v.id == videoId && (kind == null || v.kind == kind),
+  );
 
-  DownloadedVideo? downloadedVideo(String videoId) {
+  /// The offline download for [videoId]. With no [kind], the video
+  /// download is preferred over an audio-only one.
+  DownloadedVideo? downloadedVideo(String videoId, {String? kind}) {
+    DownloadedVideo? audio;
     for (final video in downloaded.value) {
-      if (video.id == videoId) return video;
+      if (video.id != videoId) continue;
+      if (kind != null) {
+        if (video.kind == kind) return video;
+      } else if (!video.isAudio) {
+        return video;
+      } else {
+        audio ??= video;
+      }
     }
-    return null;
+    return kind == null ? audio : null;
   }
 
   /// Loads the registry once, pruning entries whose file is gone.
@@ -477,7 +590,13 @@ class VideoDownloadService {
           continue;
         }
         final headers = headersForClient(client);
-        final status = await _validateStreamUrl(selected, headers);
+        // Downloads skip the validation probe: googlevideo URLs can be
+        // single-use for some clients, and a probe range GET may burn
+        // the URL before the real download starts. The chunked
+        // downloader surfaces a dead URL as a clear error instead.
+        final status = forDownload
+            ? null
+            : await _validateStreamUrl(selected, headers);
         if (status != null) {
           lastError = StateError(
             'Video stream from $clientName rejected (HTTP $status)',
@@ -572,7 +691,10 @@ class VideoDownloadService {
         logger.log('NewPipeExtractor for $videoId: no muxed stream');
         return null;
       }
-      final status = await _validateStreamUrl(selected, _newPipeHeaders);
+      // See resolveStream: no validation probe for downloads.
+      final status = forDownload
+          ? null
+          : await _validateStreamUrl(selected, _newPipeHeaders);
       if (status != null) {
         logger.log('NewPipeExtractor stream for $videoId '
             'failed validation: HTTP $status');
@@ -588,26 +710,97 @@ class VideoDownloadService {
     }
   }
 
-  /// Plain HTTP byte stream for downloading a NewPipeExtractor stream,
-  /// which has no youtube_explode_dart [StreamInfo] to fetch through.
-  Stream<List<int>> _httpDownloadBytes(
+  /// Chunked ranged HTTP download, the way yt-dlp/NewPipe fetch
+  /// googlevideo streams: sequential ~8 MB `Range` requests instead of
+  /// one full GET (which the CDN throttles and sometimes rejects), each
+  /// chunk retried up to 3 times resuming from the byte offset already
+  /// received. [onTotal] reports the file size as soon as the first
+  /// response reveals it (Content-Range/Content-Length) so progress can
+  /// show a percentage. Works for NewPipeExtractor and InnerTube URLs
+  /// alike, as long as [headers] are the ones the URL is bound to.
+  Stream<List<int>> _chunkedDownloadBytes(
     Uri url,
-    Map<String, String> headers,
-  ) async* {
+    Map<String, String> headers, {
+    void Function(int totalBytes)? onTotal,
+  }) async* {
     final client = http.Client();
+    var offset = 0;
+    int? total;
     try {
-      final request = http.Request('GET', url)..headers.addAll(headers);
-      final response = await client
-          .send(request)
-          .timeout(const Duration(seconds: 30));
-      if (response.statusCode != 200 && response.statusCode != 206) {
-        await response.stream.listen((_) {}).cancel();
-        throw HttpException(
-          'Video download rejected (HTTP ${response.statusCode})',
-          uri: url,
-        );
+      while (true) {
+        final range = planDownloadChunk(offset, totalBytes: total);
+        if (range == null) break;
+        var attempts = 0;
+        while (true) {
+          attempts++;
+          final chunkStart = offset;
+          try {
+            final request = http.Request('GET', url)
+              ..headers.addAll(headers)
+              ..headers['Range'] = 'bytes=${range.start}-${range.end}';
+            final response = await client
+                .send(request)
+                .timeout(const Duration(seconds: 30));
+            if (response.statusCode == 200) {
+              if (offset > 0) {
+                // Server ignored the range; using this body would
+                // duplicate bytes. Treat as a failed chunk.
+                await response.stream.listen((_) {}).cancel();
+                throw HttpException(
+                  'Download server ignored range request',
+                  uri: url,
+                );
+              }
+              final length = response.contentLength;
+              if (length != null && length > 0) {
+                total = length;
+                onTotal?.call(length);
+              }
+              await for (final chunk in response.stream) {
+                offset += chunk.length;
+                yield chunk;
+              }
+              return;
+            }
+            if (response.statusCode != 206) {
+              await response.stream.listen((_) {}).cancel();
+              throw HttpException(
+                'Download rejected (HTTP ${response.statusCode})',
+                uri: url,
+              );
+            }
+            final rangeTotal = parseContentRangeTotal(
+              response.headers['content-range'],
+            );
+            if (rangeTotal != null && rangeTotal > 0 && total == null) {
+              total = rangeTotal;
+              onTotal?.call(rangeTotal);
+            }
+            await for (final chunk in response.stream) {
+              offset += chunk.length;
+              yield chunk;
+            }
+            break;
+          } catch (error) {
+            if (error is DownloadCancelled) rethrow;
+            // Bytes already yielded for this chunk stay yielded; the
+            // retry resumes from the current offset. Re-plan the range
+            // unless nothing was received and attempts are exhausted.
+            if (attempts >= 3) rethrow;
+            logger.log(
+              'Download chunk at $chunkStart failed '
+              '(attempt $attempts), retrying: $error',
+            );
+            await Future<void>.delayed(Duration(seconds: attempts * 2));
+            if (offset != chunkStart) break;
+          }
+        }
+        if (total == null) {
+          // No size known and the last chunk came back short of a full
+          // chunk: that was the end of the file.
+          if (offset - range.start < 8 * 1024 * 1024) break;
+        }
       }
-      yield* response.stream;
     } finally {
       client.close();
     }
@@ -644,81 +837,305 @@ class VideoDownloadService {
     }
   }
 
-  /// Downloads [video] for offline playback. Safe to call twice: an
-  /// already-downloaded video returns immediately and a duplicate call
-  /// joins the in-flight download.
-  Future<DownloadedVideo> download(MusynVideo video) async {
-    await load();
-    final existing = downloadedVideo(video.id);
-    if (existing != null && await (await fileFor(existing)).exists()) {
-      return existing;
-    }
-    final running = _inFlight[video.id];
-    if (running != null) return running;
-    final future = _download(video);
-    _inFlight[video.id] = future;
+  /// Download choices for the options sheet: every muxed video quality
+  /// plus the best audio-only streams (M4A preferred), via
+  /// NewPipeExtractor when available, else the InnerTube chain. URLs
+  /// are deliberately NOT validation-probed (a probe can burn a
+  /// single-use googlevideo URL); the chunked downloader reports a
+  /// dead URL as a clear error and [download] falls through to the
+  /// next option of the same kind.
+  Future<List<VideoDownloadOption>> downloadOptions(MusynVideo video) async {
+    final viaNewPipe = await _newPipeDownloadOptions(video.id);
+    if (viaNewPipe.isNotEmpty) return sortDownloadOptions(viaNewPipe);
+    return sortDownloadOptions(await _innerTubeDownloadOptions(video.id));
+  }
+
+  Future<List<VideoDownloadOption>> _newPipeDownloadOptions(
+    String videoId,
+  ) async {
+    if (kIsWeb || !Platform.isAndroid) return const [];
     try {
-      return await future;
-    } finally {
-      _inFlight.remove(video.id);
+      final video = await VideoExtractor.getStream(
+        'https://www.youtube.com/watch?v=$videoId',
+      ).timeout(const Duration(seconds: 30));
+      final options = <VideoDownloadOption>[];
+      final seenVideo = <String>{};
+      for (final stream in video.videoStreams) {
+        final rawUrl = stream.url;
+        if (rawUrl == null || rawUrl.isEmpty) continue;
+        final url = Uri.tryParse(rawUrl);
+        if (url == null || !url.hasScheme) continue;
+        final height = parseVideoResolutionHeight(stream.resolution);
+        final container = normalizeVideoContainer(
+          stream.formatSuffix,
+          stream.formatName,
+        );
+        if (!seenVideo.add('$height/$container')) continue;
+        final quality = (stream.resolution ?? '').isNotEmpty
+            ? stream.resolution!
+            : (height > 0 ? '${height}p' : '');
+        options.add(
+          VideoDownloadOption(
+            kind: DownloadedVideo.kindVideo,
+            label:
+                'Video${quality.isEmpty ? '' : ' · $quality'} '
+                '${container.toUpperCase()}',
+            resolved: ResolvedVideoStream(
+              option: VideoStreamOption(
+                url: url,
+                width: height * 16 ~/ 9,
+                height: height,
+                container: container,
+                qualityLabel: quality,
+                sizeBytes: 0,
+                bitrateKbps: 0,
+              ),
+              headers: _newPipeHeaders,
+            ),
+          ),
+        );
+      }
+      final seenAudio = <String>{};
+      for (final stream in video.audioOnlyStreams) {
+        final rawUrl = stream.url;
+        if (rawUrl == null || rawUrl.isEmpty) continue;
+        final url = Uri.tryParse(rawUrl);
+        if (url == null || !url.hasScheme) continue;
+        final container = normalizeAudioContainer(
+          stream.formatSuffix,
+          stream.formatName,
+        );
+        // Keep the best bitrate per container; options are sorted later
+        // and the sheet shows the top audio choices.
+        final key = container;
+        final existing = options.indexWhere(
+          (o) => o.isAudio && o.resolved.option.container == key,
+        );
+        final candidate = VideoDownloadOption(
+          kind: DownloadedVideo.kindAudio,
+          label:
+              'Audio · ${container.toUpperCase()}'
+              '${stream.averageBitrate > 0 ? ' ${stream.averageBitrate} kbps' : ''}',
+          resolved: ResolvedVideoStream(
+            option: VideoStreamOption(
+              url: url,
+              width: 0,
+              height: 0,
+              container: container,
+              qualityLabel:
+                  'Audio · ${container.toUpperCase()}'
+                  '${stream.averageBitrate > 0 ? ' ${stream.averageBitrate} kbps' : ''}',
+              sizeBytes: 0,
+              bitrateKbps: stream.averageBitrate.toDouble(),
+            ),
+            headers: _newPipeHeaders,
+          ),
+        );
+        if (!seenAudio.add(key)) {
+          if (existing >= 0 &&
+              candidate.resolved.option.bitrateKbps >
+                  options[existing].resolved.option.bitrateKbps) {
+            options[existing] = candidate;
+          }
+          continue;
+        }
+        options.add(candidate);
+      }
+      return options;
+    } catch (error) {
+      logger.log('NewPipeExtractor options failed for $videoId: $error');
+      return const [];
     }
   }
 
-  Future<DownloadedVideo> _download(MusynVideo video) async {
+  Future<List<VideoDownloadOption>> _innerTubeDownloadOptions(
+    String videoId,
+  ) async {
+    Object? lastError;
+    for (final client in videoPlaybackClients()) {
+      try {
+        final manifest = await ytClient.videos.streams
+            .getManifest(videoId, ytClients: [client])
+            .timeout(const Duration(seconds: 15));
+        final headers = headersForClient(client);
+        final options = <VideoDownloadOption>[];
+        for (final option in _optionsFromManifest(manifest)) {
+          if (option.isHls) continue;
+          options.add(
+            VideoDownloadOption(
+              kind: DownloadedVideo.kindVideo,
+              label:
+                  'Video · ${option.qualityLabel} '
+                  '${option.container.toUpperCase()}',
+              resolved: ResolvedVideoStream(
+                option: option,
+                headers: headers,
+                client: client,
+              ),
+            ),
+          );
+        }
+        for (final stream in manifest.audioOnly) {
+          final container = normalizeAudioContainer(
+            stream.container.name,
+            null,
+          );
+          options.add(
+            VideoDownloadOption(
+              kind: DownloadedVideo.kindAudio,
+              label:
+                  'Audio · ${container.toUpperCase()} '
+                  '${stream.bitrate.kiloBitsPerSecond.round()} kbps',
+              resolved: ResolvedVideoStream(
+                option: VideoStreamOption(
+                  url: stream.url,
+                  width: 0,
+                  height: 0,
+                  container: container,
+                  qualityLabel:
+                      'Audio · ${container.toUpperCase()} '
+                      '${stream.bitrate.kiloBitsPerSecond.round()} kbps',
+                  sizeBytes: stream.size.totalBytes,
+                  bitrateKbps: stream.bitrate.kiloBitsPerSecond,
+                  info: stream,
+                ),
+                headers: headers,
+                client: client,
+              ),
+            ),
+          );
+        }
+        if (options.isNotEmpty) return options;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError ?? StateError('No downloadable stream available');
+  }
+
+  /// Downloads [video] for offline playback, as [option] when given
+  /// (from the options sheet), otherwise the best video quality. Safe
+  /// to call twice for the same kind: an already-downloaded entry
+  /// returns immediately and a duplicate call joins the in-flight
+  /// download. Video and audio downloads of the same video are
+  /// separate entries and can coexist.
+  Future<DownloadedVideo> download(
+    MusynVideo video, {
+    VideoDownloadOption? option,
+  }) async {
+    await load();
+    final kind = option?.kind ?? DownloadedVideo.kindVideo;
+    final existing = downloadedVideo(video.id, kind: kind);
+    if (existing != null && await (await fileFor(existing)).exists()) {
+      return existing;
+    }
+    final key = '${video.id}/$kind';
+    final running = _inFlight[key];
+    if (running != null) return running;
+    final future = _download(video, option: option);
+    _inFlight[key] = future;
+    try {
+      return await future;
+    } finally {
+      _inFlight.remove(key);
+    }
+  }
+
+  Future<DownloadedVideo> _download(
+    MusynVideo video, {
+    VideoDownloadOption? option,
+  }) async {
     final cancellation = DownloadCancellation();
     _cancellations[video.id] = cancellation;
     _setState(video.id, const VideoDownloadState(receivedBytes: 0));
     try {
-      final resolved = await cancellation.race(
-        resolveStream(video.id, forDownload: true),
-      );
-      final option = resolved.option;
-      final info = option.info;
-      final dir = await videosDirectory();
-      final fileName = sanitizeVideoFileName(
-        video.title,
-        video.id,
-        option.container,
-      );
-      final destination = File('${dir.path}/$fileName');
-      // InnerTube streams download through youtube_explode_dart;
-      // NewPipeExtractor streams (no StreamInfo/client) over plain HTTP.
-      final bytes = (info != null && resolved.client != null)
-          ? ytClient.videos.streams.get(info, ytClient: resolved.client)
-          : _httpDownloadBytes(option.url, resolved.headers);
-      await writeDownloadAtomically(
-        destination: destination,
-        bytes: bytes,
-        cancellation: cancellation,
-        expectedBytes: option.sizeBytes > 0 ? option.sizeBytes : null,
-        minimumBytes: 65536,
-        idleTimeout: const Duration(seconds: 60),
-        onProgress: (received, total) => _setState(
-          video.id,
-          VideoDownloadState(receivedBytes: received, totalBytes: total),
+      final options = await cancellation.race(downloadOptions(video));
+      final kind = option?.kind ?? DownloadedVideo.kindVideo;
+      // Try the chosen option first, then the other options of the
+      // same kind: a dead/403 URL should not fail the whole download
+      // when another quality or container would work.
+      final attempts = <VideoDownloadOption>[
+        if (option != null) option,
+        ...options.where(
+          (o) => o.kind == kind && o.resolved.option.url != option?.resolved.option.url,
         ),
-      );
-      final entry = DownloadedVideo(
-        id: video.id,
-        title: video.title,
-        author: video.author,
-        thumbnailUrl: video.thumbnailUrl,
-        fileName: fileName,
-        sizeBytes: await destination.length(),
-        downloadedAtMs: DateTime.now().millisecondsSinceEpoch,
-        durationSeconds: video.durationSeconds,
-        qualityLabel: option.qualityLabel,
-      );
-      downloaded.value = [
-        entry,
-        ...downloaded.value.where((v) => v.id != video.id),
       ];
-      await _saveRegistry();
-      return entry;
+      if (attempts.isEmpty) {
+        throw StateError('No downloadable ${kind} stream available');
+      }
+      Object? lastError;
+      for (final attempt in attempts) {
+        cancellation.check();
+        try {
+          return await _downloadOption(video, attempt, cancellation);
+        } on DownloadCancelled {
+          rethrow;
+        } catch (error) {
+          lastError = error;
+          logger.log(
+            'Download of ${video.id} via ${attempt.label} failed: $error',
+          );
+          _setState(video.id, const VideoDownloadState(receivedBytes: 0));
+        }
+      }
+      throw lastError ?? StateError('Download failed');
     } finally {
       _cancellations.remove(video.id);
       _setState(video.id, null);
     }
+  }
+
+  Future<DownloadedVideo> _downloadOption(
+    MusynVideo video,
+    VideoDownloadOption choice,
+    DownloadCancellation cancellation,
+  ) async {
+    final option = choice.resolved.option;
+    final dir = await videosDirectory();
+    final fileName = sanitizeVideoFileName(
+      choice.isAudio ? '${video.title} (audio)' : video.title,
+      video.id,
+      option.container,
+    );
+    final destination = File('${dir.path}/$fileName');
+    int? knownTotal = option.sizeBytes > 0 ? option.sizeBytes : null;
+    await writeDownloadAtomically(
+      destination: destination,
+      bytes: _chunkedDownloadBytes(
+        option.url,
+        choice.resolved.headers,
+        onTotal: (total) => knownTotal = total,
+      ),
+      cancellation: cancellation,
+      expectedBytes: option.sizeBytes > 0 ? option.sizeBytes : null,
+      totalBytes: () => knownTotal,
+      minimumBytes: choice.isAudio ? 16384 : 65536,
+      idleTimeout: const Duration(seconds: 60),
+      onProgress: (received, total) => _setState(
+        video.id,
+        VideoDownloadState(receivedBytes: received, totalBytes: total),
+      ),
+    );
+    final entry = DownloadedVideo(
+      id: video.id,
+      title: video.title,
+      author: video.author,
+      thumbnailUrl: video.thumbnailUrl,
+      fileName: fileName,
+      sizeBytes: await destination.length(),
+      downloadedAtMs: DateTime.now().millisecondsSinceEpoch,
+      durationSeconds: video.durationSeconds,
+      qualityLabel: option.qualityLabel,
+      kind: choice.kind,
+    );
+    downloaded.value = [
+      entry,
+      ...downloaded.value.where(
+        (v) => !(v.id == video.id && v.kind == choice.kind),
+      ),
+    ];
+    await _saveRegistry();
+    return entry;
   }
 
   void cancelDownload(String videoId) {
@@ -740,7 +1157,9 @@ class VideoDownloadService {
     await load();
     final file = await fileFor(video);
     if (await file.exists()) await file.delete();
-    downloaded.value = downloaded.value.where((v) => v.id != video.id).toList();
+    downloaded.value = downloaded.value
+        .where((v) => !(v.id == video.id && v.kind == video.kind))
+        .toList();
     await _saveRegistry();
   }
 
