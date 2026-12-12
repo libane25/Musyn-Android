@@ -307,4 +307,43 @@ void main() {
       expect(legacy.single.isAudio, isFalse);
     });
   });
+
+  group('audio downloads are songs', () {
+    test('songMapForDownloadedAudio carries song metadata', () {
+      const video = MusynVideo(
+        id: 'abc123',
+        title: 'A song',
+        author: 'Channel',
+        thumbnailUrl: 'https://example.com/t.jpg',
+        durationSeconds: 213,
+      );
+      final song = songMapForDownloadedAudio(video);
+      expect(song['ytid'], 'abc123');
+      expect(song['title'], 'A song');
+      expect(song['artist'], 'Channel');
+      expect(song['highResImage'], 'https://example.com/t.jpg');
+      expect(song['image'], 'https://example.com/t.jpg');
+      expect(song['duration'], 213);
+    });
+
+    test('legacyAudioDownloads picks only audio entries to migrate', () {
+      DownloadedVideo entry(String id, String kind) => DownloadedVideo(
+        id: id,
+        title: id,
+        author: '',
+        thumbnailUrl: '',
+        fileName: '$id.bin',
+        sizeBytes: 1,
+        downloadedAtMs: 1,
+        kind: kind,
+      );
+      final entries = [
+        entry('v1', DownloadedVideo.kindVideo),
+        entry('a1', DownloadedVideo.kindAudio),
+        entry('v2', DownloadedVideo.kindVideo),
+      ];
+      expect(legacyAudioDownloads(entries).map((v) => v.id), ['a1']);
+      expect(legacyAudioDownloads(const []), isEmpty);
+    });
+  });
 }
