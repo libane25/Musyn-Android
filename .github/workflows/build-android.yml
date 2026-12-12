@@ -58,7 +58,8 @@ jobs:
         working-directory: port/Musyn-main
         run: |
           flutter build apk --release --target-platform android-arm64 || true
-          APK="$(find port/Musyn-main/build -name 'app-release.apk' | head -n 1)"
+          find port -name '*.apk' -print
+          APK="$(find port -name '*.apk' | head -n 1)"
           echo "Produced APK: $APK"
           test -n "$APK"
           mkdir -p port/Musyn-main/build/app/outputs/flutter-apk
