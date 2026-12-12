@@ -1,19 +1,24 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:musyn/services/audio/audio_runtime.dart';
-import 'package:musyn/services/download_transfer.dart';
 import 'package:musyn/services/logger_service.dart';
 import 'package:musyn/services/video_download_service.dart';
 import 'package:musyn/theme/app_themes.dart';
-import 'package:musyn/utilities/flutter_toast.dart';
+import 'package:musyn/widgets/video_download_sheet.dart';
 import 'package:video_player/video_player.dart';
 
 /// Plays one YouTube video, streamed directly from YouTube's CDN or from
 /// the offline download when one exists. Music playback is paused as soon
 /// as the video starts so the two never play over each other.
+///
+/// Video/Audio mode: Video mode is the native player; Audio mode hands
+/// playback to the music audio handler (background play, notification,
+/// mini-player) at the same position. Backgrounding the app in Video
+/// mode switches to Audio mode automatically so the sound keeps going.
 class VideoPlayerPage extends StatefulWidget {
   const VideoPlayerPage({super.key, required this.video, this.downloaded});
 
@@ -26,7 +31,10 @@ class VideoPlayerPage extends StatefulWidget {
   State<VideoPlayerPage> createState() => _VideoPlayerPageState();
 }
 
-class _VideoPlayerPageState extends State<VideoPlayerPage> {
+enum _PlayerMode { video, audio }
+
+class _VideoPlayerPageState extends State<VideoPlayerPage>
+    with WidgetsBindingObserver {
   final _service = VideoDownloadService.instance;
 
   VideoPlayerController? _controller;
@@ -39,15 +47,35 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   double? _dragSeconds;
   Timer? _hideControlsTimer;
   int _loadToken = 0;
+  _PlayerMode _mode = _PlayerMode.video;
+
+  /// Last rebuild-relevant controller state, to avoid setState storms:
+  /// the controller notifies many times per second while playing.
+  (int, bool, bool, int)? _lastControllerSnapshot;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_load());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Background play: leaving the app in Video mode hands playback to
+    // the music audio handler (Audio mode) so audio continues with the
+    // notification/mini-player. Returning keeps Audio mode; the user
+    // can switch back to Video, resuming at the audio position.
+    if (state == AppLifecycleState.paused &&
+        _mode == _PlayerMode.video &&
+        (_controller?.value.isPlaying ?? false)) {
+      unawaited(_setMode(_PlayerMode.audio));
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _loadToken++;
     _hideControlsTimer?.cancel();
     _controller?.removeListener(_onControllerChanged);
@@ -158,7 +186,64 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   }
 
   void _onControllerChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final value = _controller?.value;
+    if (value == null) return;
+    final snapshot = (
+      value.position.inSeconds,
+      value.isPlaying,
+      value.isBuffering,
+      value.duration.inSeconds,
+    );
+    if (snapshot == _lastControllerSnapshot && _dragSeconds == null) return;
+    _lastControllerSnapshot = snapshot;
+    setState(() {});
+  }
+
+  Map<String, dynamic> _songMap() => {
+    'ytid': widget.video.id,
+    'title': widget.video.title,
+    'artist': widget.video.author,
+    'videoAuthor': widget.video.author,
+    'highResImage': widget.video.thumbnailUrl,
+    'image': widget.video.thumbnailUrl,
+    'duration': widget.video.durationSeconds,
+    'isLive': widget.video.isLive,
+  };
+
+  /// Switches between Video and Audio mode, carrying the position over.
+  Future<void> _setMode(_PlayerMode mode) async {
+    if (mode == _mode) return;
+    HapticFeedback.selectionClick();
+    if (mode == _PlayerMode.audio) {
+      final position = _controller?.value.position ?? Duration.zero;
+      setState(() => _mode = _PlayerMode.audio);
+      if (_fullscreen) unawaited(_setFullscreen(false));
+      await _controller?.pause();
+      if (!isAudioHandlerInitialized) return;
+      await audioHandler.playSingleSong(_songMap());
+      if (position > const Duration(seconds: 2)) {
+        try {
+          await audioHandler.audioPlayer.seek(position);
+        } catch (_) {}
+      }
+    } else {
+      var position = _controller?.value.position ?? Duration.zero;
+      if (isAudioHandlerInitialized &&
+          audioHandler.currentPlayingYtid.value == widget.video.id) {
+        position = audioHandler.audioPlayer.position;
+      }
+      setState(() => _mode = _PlayerMode.video);
+      if (isAudioHandlerInitialized) unawaited(audioHandler.pause());
+      final controller = _controller;
+      if (controller != null && controller.value.isInitialized) {
+        if (position > Duration.zero) await controller.seekTo(position);
+        await controller.play();
+        _scheduleHideControls();
+      } else if (_error == null && !_loading) {
+        unawaited(_load());
+      }
+    }
   }
 
   void _scheduleHideControls() {
@@ -215,32 +300,8 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
-  Future<void> _download() async {
-    try {
-      await _service.download(widget.video);
-      if (mounted) {
-        showToast(
-          context,
-          'Video saved for offline',
-          icon: CupertinoIcons.arrow_down_circle_fill,
-        );
-      }
-    } on DownloadCancelled {
-      if (mounted) showToast(context, 'Download cancelled');
-    } catch (error, stackTrace) {
-      logger.log(
-        'Video download failed for ${widget.video.id}',
-        error: error,
-        stackTrace: stackTrace,
-      );
-      if (mounted) {
-        showToast(
-          context,
-          'Video download failed',
-          icon: CupertinoIcons.exclamationmark_circle,
-        );
-      }
-    }
+  void _download() {
+    unawaited(showVideoDownloadSheet(context, video: widget.video));
   }
 
   @override
@@ -304,6 +365,26 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
             ),
           ),
           const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            child: CupertinoSlidingSegmentedControl<_PlayerMode>(
+              groupValue: _mode,
+              children: const {
+                _PlayerMode.video: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 6),
+                  child: Text('Video'),
+                ),
+                _PlayerMode.audio: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 6),
+                  child: Text('Audio · background'),
+                ),
+              },
+              onValueChanged: (mode) {
+                if (mode != null) unawaited(_setMode(mode));
+              },
+            ),
+          ),
+          const SizedBox(height: 16),
           _downloadRow(),
         ],
       ),
@@ -323,9 +404,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
               padding: EdgeInsets.zero,
               onPressed: state != null
                   ? () => _service.cancelDownload(widget.video.id)
-                  : isSaved
-                  ? null
-                  : () => unawaited(_download()),
+                  : () => _download(),
               child: Icon(
                 state != null
                     ? CupertinoIcons.xmark_circle
@@ -402,15 +481,22 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
                     color: CupertinoColors.activeGreen,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    'Saved offline · ${formatVideoBytes(saved.sizeBytes)}',
-                    style: const TextStyle(fontSize: 14),
+                  Expanded(
+                    child: Text(
+                      'Saved offline · ${formatVideoBytes(saved.sizeBytes)}',
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                  ),
+                  CupertinoButton(
+                    padding: EdgeInsets.zero,
+                    onPressed: _download,
+                    child: const Text('More options'),
                   ),
                 ],
               );
             }
             return CupertinoButton.filled(
-              onPressed: () => unawaited(_download()),
+              onPressed: _download,
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -443,11 +529,16 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
             if (controller != null && value!.isInitialized)
               VideoPlayer(controller)
             else if (widget.video.thumbnailUrl.isNotEmpty)
-              Image.network(
-                widget.video.thumbnailUrl,
+              CachedNetworkImage(
+                imageUrl: widget.video.thumbnailUrl,
                 fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                memCacheWidth: 960,
+                fadeInDuration: const Duration(milliseconds: 250),
+                placeholder: (_, _) =>
+                    const ColoredBox(color: CupertinoColors.black),
+                errorWidget: (_, _, _) => const SizedBox.shrink(),
               ),
+            if (_mode == _PlayerMode.audio) _audioModeOverlay(),
             GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _toggleControls,
@@ -457,8 +548,15 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
             if (_loading || (value?.isBuffering ?? false))
               const Center(child: CupertinoActivityIndicator(radius: 16)),
             if (_error != null) _errorOverlay(),
-            if (_controlsVisible && _error == null && value != null)
-              _controlsOverlay(value),
+            if (_error == null && value != null && _mode == _PlayerMode.video)
+              AnimatedOpacity(
+                opacity: _controlsVisible ? 1 : 0,
+                duration: const Duration(milliseconds: 200),
+                child: IgnorePointer(
+                  ignoring: !_controlsVisible,
+                  child: _controlsOverlay(value),
+                ),
+              ),
           ],
         ),
       ),
@@ -469,6 +567,34 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
       );
     }
     return video;
+  }
+
+  Widget _audioModeOverlay() {
+    return ColoredBox(
+      color: const Color(0x99000000),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              CupertinoIcons.music_note,
+              color: CupertinoColors.white,
+              size: 40,
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              'Playing audio in background',
+              style: TextStyle(color: CupertinoColors.white, fontSize: 15),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Use the mini-player or notification to control it',
+              style: TextStyle(color: Color(0xCCFFFFFF), fontSize: 13),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _errorOverlay() {
