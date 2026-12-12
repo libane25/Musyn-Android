@@ -18,7 +18,11 @@ import 'package:video_player/video_player.dart';
 /// Video/Audio mode: Video mode is the native player; Audio mode hands
 /// playback to the music audio handler (background play, notification,
 /// mini-player) at the same position. Backgrounding the app in Video
-/// mode switches to Audio mode automatically so the sound keeps going.
+/// mode switches to Audio mode automatically so the sound keeps going:
+/// the audio stream is primed (pre-resolved) while the video plays in
+/// the foreground, and the handoff triggers on inactive/hidden/paused
+/// using the last known playing state, because by the time `paused`
+/// arrives the platform player may already report not-playing.
 class VideoPlayerPage extends StatefulWidget {
   const VideoPlayerPage({super.key, required this.video, this.downloaded});
 
@@ -46,8 +50,19 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
   bool _controlsVisible = true;
   double? _dragSeconds;
   Timer? _hideControlsTimer;
+  Timer? _backgroundHandoffTimer;
   int _loadToken = 0;
   _PlayerMode _mode = _PlayerMode.video;
+  AppLifecycleState _lifecycle = AppLifecycleState.resumed;
+
+  /// Last playing state seen while the app was in the foreground.
+  /// Minimizing can make the platform player report paused before the
+  /// lifecycle callback runs, so the background handoff must not rely
+  /// on `controller.value.isPlaying` at that moment.
+  bool _videoWasPlaying = false;
+  Duration _lastKnownPosition = Duration.zero;
+  bool _handoffInProgress = false;
+  bool _audioPrimed = false;
 
   /// Last rebuild-relevant controller state, to avoid setState storms:
   /// the controller notifies many times per second while playing.
@@ -66,10 +81,42 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     // the music audio handler (Audio mode) so audio continues with the
     // notification/mini-player. Returning keeps Audio mode; the user
     // can switch back to Video, resuming at the audio position.
-    if (state == AppLifecycleState.paused &&
-        _mode == _PlayerMode.video &&
-        (_controller?.value.isPlaying ?? false)) {
-      unawaited(_setMode(_PlayerMode.audio));
+    //
+    // Trigger on inactive/hidden as well as paused: waiting for
+    // `paused` alone is too late — the platform player may already
+    // report not-playing by then, and starting stream resolution
+    // only after backgrounding can be throttled/killed. `inactive`
+    // is debounced briefly so a transient interruption that returns
+    // straight to resumed (notification shade peek, system dialog)
+    // does not switch modes; hidden/paused mean the app really left
+    // the foreground, so hand off immediately.
+    _lifecycle = state;
+    if (state == AppLifecycleState.resumed) {
+      _backgroundHandoffTimer?.cancel();
+      _backgroundHandoffTimer = null;
+      return;
+    }
+    if (_mode != _PlayerMode.video || _handoffInProgress) return;
+    final playing =
+        (_controller?.value.isPlaying ?? false) || _videoWasPlaying;
+    if (!playing) return;
+    if (state == AppLifecycleState.inactive) {
+      _backgroundHandoffTimer ??= Timer(
+        const Duration(milliseconds: 600),
+        () {
+          _backgroundHandoffTimer = null;
+          if (_lifecycle != AppLifecycleState.resumed &&
+              _mode == _PlayerMode.video &&
+              !_handoffInProgress) {
+            unawaited(_setMode(_PlayerMode.audio, fromBackground: true));
+          }
+        },
+      );
+    } else if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _backgroundHandoffTimer?.cancel();
+      _backgroundHandoffTimer = null;
+      unawaited(_setMode(_PlayerMode.audio, fromBackground: true));
     }
   }
 
@@ -78,6 +125,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     WidgetsBinding.instance.removeObserver(this);
     _loadToken++;
     _hideControlsTimer?.cancel();
+    _backgroundHandoffTimer?.cancel();
     _controller?.removeListener(_onControllerChanged);
     unawaited(_controller?.dispose() ?? Future<void>.value());
     if (_fullscreen) unawaited(_restoreSystemUi());
@@ -189,6 +237,20 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     if (!mounted) return;
     final value = _controller?.value;
     if (value == null) return;
+    if (_lifecycle == AppLifecycleState.resumed &&
+        _mode == _PlayerMode.video) {
+      _videoWasPlaying = value.isPlaying;
+      if (value.position > Duration.zero) {
+        _lastKnownPosition = value.position;
+      }
+      // Pre-resolve the audio stream while in the foreground so a
+      // background handoff is just play+seek, with no network
+      // resolution starting after the app is minimized.
+      if (value.isPlaying && !_audioPrimed && isAudioHandlerInitialized) {
+        _audioPrimed = true;
+        unawaited(audioHandler.primeSong(_songMap()));
+      }
+    }
     final snapshot = (
       value.position.inSeconds,
       value.isPlaying,
@@ -212,20 +274,45 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
   };
 
   /// Switches between Video and Audio mode, carrying the position over.
-  Future<void> _setMode(_PlayerMode mode) async {
-    if (mode == _mode) return;
-    HapticFeedback.selectionClick();
+  /// [fromBackground] is the minimize handoff: no haptics, position
+  /// from the last foreground observation, and playback is explicitly
+  /// (re)started after the seek so audio cannot sit loaded-but-paused.
+  Future<void> _setMode(
+    _PlayerMode mode, {
+    bool fromBackground = false,
+  }) async {
+    if (mode == _mode || _handoffInProgress) return;
+    if (!fromBackground) HapticFeedback.selectionClick();
     if (mode == _PlayerMode.audio) {
-      final position = _controller?.value.position ?? Duration.zero;
-      setState(() => _mode = _PlayerMode.audio);
-      if (_fullscreen) unawaited(_setFullscreen(false));
-      await _controller?.pause();
-      if (!isAudioHandlerInitialized) return;
-      await audioHandler.playSingleSong(_songMap());
-      if (position > const Duration(seconds: 2)) {
-        try {
-          await audioHandler.audioPlayer.seek(position);
-        } catch (_) {}
+      _handoffInProgress = true;
+      try {
+        final controllerPosition =
+            _controller?.value.position ?? Duration.zero;
+        final position = controllerPosition > _lastKnownPosition
+            ? controllerPosition
+            : _lastKnownPosition;
+        if (mounted) setState(() => _mode = _PlayerMode.audio);
+        if (_fullscreen && !fromBackground) {
+          unawaited(_setFullscreen(false));
+        }
+        await _controller?.pause();
+        if (!isAudioHandlerInitialized) return;
+        await audioHandler.playSingleSong(_songMap());
+        if (position > const Duration(seconds: 2)) {
+          try {
+            await audioHandler.audioPlayer.seek(position);
+          } catch (_) {}
+        }
+        if (!audioHandler.audioPlayer.playing) {
+          await audioHandler.play();
+        }
+        logger.log(
+          'Video player audio handoff for ${widget.video.id} '
+          'at ${position.inSeconds}s'
+          '${fromBackground ? ' (background)' : ''}',
+        );
+      } finally {
+        _handoffInProgress = false;
       }
     } else {
       var position = _controller?.value.position ?? Duration.zero;
@@ -264,6 +351,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
     if (controller.value.isPlaying) {
+      _videoWasPlaying = false;
       await controller.pause();
       _hideControlsTimer?.cancel();
       if (mounted) setState(() => _controlsVisible = true);
@@ -398,7 +486,9 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
         return ValueListenableBuilder<List<DownloadedVideo>>(
           valueListenable: _service.downloaded,
           builder: (context, downloaded, _) {
-            final isSaved = downloaded.any((v) => v.id == widget.video.id);
+            final isSaved = downloaded.any(
+              (v) => v.id == widget.video.id && !v.isAudio,
+            );
             final state = active[widget.video.id];
             return CupertinoButton(
               padding: EdgeInsets.zero,
@@ -432,7 +522,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
           valueListenable: _service.downloaded,
           builder: (context, downloaded, _) {
             final saved = downloaded
-                .where((v) => v.id == widget.video.id)
+                .where((v) => v.id == widget.video.id && !v.isAudio)
                 .firstOrNull;
             final state = active[widget.video.id];
             if (state != null) {
