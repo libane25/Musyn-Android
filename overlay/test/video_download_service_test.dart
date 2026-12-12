@@ -1,0 +1,150 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:musyn/services/video_download_service.dart';
+
+VideoStreamOption option({
+  required int height,
+  String container = 'mp4',
+  bool isHls = false,
+  double bitrateKbps = 800,
+  int sizeBytes = 1000,
+}) => VideoStreamOption(
+  url: Uri.parse('https://example.com/$height.$container'),
+  width: height * 16 ~/ 9,
+  height: height,
+  container: container,
+  qualityLabel: '${height}p',
+  sizeBytes: sizeBytes,
+  bitrateKbps: bitrateKbps,
+  isHls: isHls,
+);
+
+void main() {
+  group('selectBestVideoStream', () {
+    test('streaming picks the highest resolution muxed stream', () {
+      final best = selectBestVideoStream([
+        option(height: 144),
+        option(height: 360),
+        option(height: 240),
+      ], forDownload: false);
+      expect(best?.height, 360);
+    });
+
+    test('streaming uses HLS only when it is strictly higher', () {
+      final higher = selectBestVideoStream([
+        option(height: 360),
+        option(height: 720, container: 'm3u8', isHls: true),
+      ], forDownload: false);
+      expect(higher?.isHls, isTrue);
+
+      final tied = selectBestVideoStream([
+        option(height: 360, container: 'm3u8', isHls: true),
+        option(height: 360),
+      ], forDownload: false);
+      expect(tied?.isHls, isFalse);
+    });
+
+    test('download never uses HLS and prefers MP4', () {
+      final best = selectBestVideoStream([
+        option(height: 720, container: 'm3u8', isHls: true),
+        option(height: 360, container: 'webm'),
+        option(height: 360),
+      ], forDownload: true);
+      expect(best?.container, 'mp4');
+      expect(best?.height, 360);
+    });
+
+    test('download falls back to non-MP4 when no MP4 exists', () {
+      final best = selectBestVideoStream([
+        option(height: 240, container: 'webm'),
+        option(height: 360, container: 'webm'),
+      ], forDownload: true);
+      expect(best?.height, 360);
+    });
+
+    test('returns null when nothing is downloadable', () {
+      expect(selectBestVideoStream(const [], forDownload: true), isNull);
+      expect(
+        selectBestVideoStream([
+          option(height: 720, container: 'm3u8', isHls: true),
+        ], forDownload: true),
+        isNull,
+      );
+    });
+
+    test('bitrate breaks resolution ties', () {
+      final best = selectBestVideoStream([
+        option(height: 360, bitrateKbps: 500),
+        option(height: 360, bitrateKbps: 900),
+      ], forDownload: false);
+      expect(best?.bitrateKbps, 900);
+    });
+  });
+
+  group('sanitizeVideoFileName', () {
+    test('strips unsafe characters and appends the video id', () {
+      expect(
+        sanitizeVideoFileName('My Video: "Live" / 2026?', 'abc123_-X', 'mp4'),
+        'My Video Live 2026 [abc123_-X].mp4',
+      );
+    });
+
+    test('falls back for empty titles and extensions', () {
+      expect(sanitizeVideoFileName('!!!', 'id1', ''), 'video [id1].mp4');
+    });
+
+    test('truncates very long titles', () {
+      final name = sanitizeVideoFileName('a' * 200, 'id1', 'webm');
+      expect(name.length, lessThan(100));
+      expect(name.endsWith('[id1].webm'), isTrue);
+    });
+  });
+
+  group('downloaded videos registry', () {
+    const video = DownloadedVideo(
+      id: 'abc123',
+      title: 'A video',
+      author: 'Channel',
+      thumbnailUrl: 'https://img.youtube.com/vi/abc123/hqdefault.jpg',
+      fileName: 'A video [abc123].mp4',
+      sizeBytes: 12345678,
+      downloadedAtMs: 1700000000000,
+      durationSeconds: 754,
+      qualityLabel: '360p',
+    );
+
+    test('encode/decode round-trips', () {
+      final decoded = decodeDownloadedVideos(encodeDownloadedVideos([video]));
+      expect(decoded, hasLength(1));
+      expect(decoded.single.id, video.id);
+      expect(decoded.single.title, video.title);
+      expect(decoded.single.fileName, video.fileName);
+      expect(decoded.single.sizeBytes, video.sizeBytes);
+      expect(decoded.single.durationSeconds, video.durationSeconds);
+      expect(decoded.single.qualityLabel, video.qualityLabel);
+    });
+
+    test('decode tolerates empty and malformed registries', () {
+      expect(decodeDownloadedVideos(''), isEmpty);
+      expect(decodeDownloadedVideos('{"not":"a list"}'), isEmpty);
+      expect(
+        decodeDownloadedVideos('[{"id":"","fileName":"x.mp4"}, 42]'),
+        isEmpty,
+      );
+    });
+  });
+
+  group('formatters', () {
+    test('formatVideoBytes', () {
+      expect(formatVideoBytes(0), '0 B');
+      expect(formatVideoBytes(512), '512 B');
+      expect(formatVideoBytes(1536), '1.5 KB');
+      expect(formatVideoBytes(12 * 1024 * 1024), '12.0 MB');
+    });
+
+    test('formatVideoDuration', () {
+      expect(formatVideoDuration(null), '');
+      expect(formatVideoDuration(65), '1:05');
+      expect(formatVideoDuration(3725), '1:02:05');
+    });
+  });
+}
