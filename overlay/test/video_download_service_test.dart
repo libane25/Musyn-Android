@@ -452,6 +452,18 @@ void main() {
       );
     });
 
+    test('parseWatchPageTokens extracts STS and visitorData', () {
+      final tokens = parseWatchPageTokens(
+        'ytcfg.set({"STS":20795001,"INNERTUBE_CONTEXT":{"client":'
+        '{"visitorData":"Cgtabc123"}}}',
+      );
+      expect(tokens.sts, '20795001');
+      expect(tokens.visitorData, 'Cgtabc123');
+      final none = parseWatchPageTokens('<html>no tokens</html>');
+      expect(none.sts, isNull);
+      expect(none.visitorData, isNull);
+    });
+
     test('isHlsOption detects HLS by flag, container and URL', () {
       expect(isHlsOption(option(height: 720, container: 'm3u8')), isTrue);
       expect(isHlsOption(option(height: 720, isHls: true)), isTrue);
