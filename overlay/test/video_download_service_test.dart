@@ -29,18 +29,40 @@ void main() {
       expect(best?.height, 360);
     });
 
-    test('streaming uses HLS only when it is strictly higher', () {
-      final higher = selectBestVideoStream([
+    test('streaming prefers direct muxed over higher HLS', () {
+      final best = selectBestVideoStream([
         option(height: 360),
         option(height: 720, container: 'm3u8', isHls: true),
+        option(height: 1080, container: 'm3u8', isHls: true),
       ], forDownload: false);
-      expect(higher?.isHls, isTrue);
+      expect(best?.isHls, isFalse);
+      expect(best?.height, 360);
+    });
 
-      final tied = selectBestVideoStream([
+    test('streaming falls back to HLS when no direct stream exists', () {
+      final best = selectBestVideoStream([
         option(height: 360, container: 'm3u8', isHls: true),
-        option(height: 360),
+        option(height: 720, container: 'm3u8', isHls: true),
       ], forDownload: false);
-      expect(tied?.isHls, isFalse);
+      expect(best?.isHls, isTrue);
+      expect(best?.height, 720);
+    });
+
+    test('streaming prefers direct MP4, then other direct containers', () {
+      final mp4 = selectBestVideoStream([
+        option(height: 720, container: 'webm'),
+        option(height: 360),
+        option(height: 1080, container: 'm3u8', isHls: true),
+      ], forDownload: false);
+      expect(mp4?.container, 'mp4');
+      expect(mp4?.height, 360);
+
+      final webm = selectBestVideoStream([
+        option(height: 720, container: 'webm'),
+        option(height: 1080, container: 'm3u8', isHls: true),
+      ], forDownload: false);
+      expect(webm?.container, 'webm');
+      expect(webm?.isHls, isFalse);
     });
 
     test('download never uses HLS and prefers MP4', () {
