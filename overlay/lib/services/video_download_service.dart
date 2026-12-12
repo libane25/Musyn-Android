@@ -92,30 +92,52 @@ class ResolvedVideoStream {
 
 /// Picks the best muxed stream.
 ///
-/// Streaming prefers the highest resolution (HLS wins only when it is
-/// strictly higher than every direct muxed stream, since direct streams seek
-/// more reliably). Downloads never use HLS and prefer MP4 whenever an MP4
-/// muxed stream exists, because it plays everywhere offline.
+/// Direct muxed streams always win over HLS: HLS manifests from the
+/// music-oriented InnerTube clients can render audio-only in ExoPlayer, so
+/// HLS is only a fallback when no direct muxed stream exists. Within the
+/// direct streams MP4 is preferred (it plays everywhere, online and
+/// offline), then the highest resolution. Downloads never use HLS.
 VideoStreamOption? selectBestVideoStream(
   List<VideoStreamOption> options, {
   required bool forDownload,
 }) {
-  var candidates = options.where((o) => !forDownload || !o.isHls).toList();
+  final direct = options.where((o) => !o.isHls).toList();
+  var candidates = direct.isNotEmpty
+      ? direct
+      : (forDownload ? <VideoStreamOption>[] : options.toList());
   if (candidates.isEmpty) return null;
-  if (forDownload) {
-    final mp4 = candidates.where((o) => o.isMp4).toList();
-    if (mp4.isNotEmpty) candidates = mp4;
-  }
+  final mp4 = candidates.where((o) => o.isMp4).toList();
+  if (mp4.isNotEmpty) candidates = mp4;
   candidates.sort((a, b) {
     final byHeight = b.height.compareTo(a.height);
     if (byHeight != 0) return byHeight;
     final byWidth = b.width.compareTo(a.width);
     if (byWidth != 0) return byWidth;
-    // At equal resolution prefer a direct stream over HLS.
-    if (a.isHls != b.isHls) return a.isHls ? 1 : -1;
     return b.bitrateKbps.compareTo(a.bitrateKbps);
   });
   return candidates.first;
+}
+
+/// InnerTube clients tried, in order, when resolving a stream for video
+/// playback. These are video-oriented clients that return direct muxed
+/// streams; the music playback chain is appended as a fallback. Downloads
+/// keep using the music chain unchanged.
+List<YoutubeApiClient> videoPlaybackClients() {
+  final clients = <YoutubeApiClient>[
+    YoutubeApiClient.androidVr,
+    YoutubeApiClient.ios,
+    YoutubeApiClient.visionOs,
+    ...youtubeStreamClients(),
+  ];
+  final seen = <String>{};
+  return [
+    for (final client in clients)
+      if (seen.add(
+        client.payload['context']?['client']?['clientName']?.toString() ??
+            client.hashCode.toString(),
+      ))
+        client,
+  ];
 }
 
 /// Filesystem-safe file name for a downloaded video. The video id is always
@@ -374,14 +396,18 @@ class VideoDownloadService {
     ];
   }
 
-  /// Resolves the best muxed stream for playback or download, trying the
-  /// same InnerTube client chain as music playback.
+  /// Resolves the best muxed stream for playback or download. Playback
+  /// tries video-oriented clients first (see [videoPlaybackClients]);
+  /// downloads keep the music playback client chain.
   Future<ResolvedVideoStream> resolveStream(
     String videoId, {
     required bool forDownload,
   }) async {
     Object? lastError;
-    for (final client in youtubeStreamClients()) {
+    final clients = forDownload
+        ? youtubeStreamClients()
+        : videoPlaybackClients();
+    for (final client in clients) {
       try {
         final manifest = await ytClient.videos.streams
             .getManifest(videoId, ytClients: [client])
