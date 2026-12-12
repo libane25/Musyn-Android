@@ -346,4 +346,86 @@ void main() {
       expect(legacyAudioDownloads(const []), isEmpty);
     });
   });
+
+  group('iOS HLS playback', () {
+    test('preferHls picks the highest HLS stream over direct muxed', () {
+      final best = selectBestVideoStream(
+        [
+          option(height: 360),
+          option(height: 720, container: 'm3u8', isHls: true),
+          option(height: 1080, container: 'm3u8', isHls: true),
+        ],
+        forDownload: false,
+        preferHls: true,
+      );
+      expect(best?.isHls, isTrue);
+      expect(best?.height, 1080);
+    });
+
+    test('preferHls still never downloads HLS', () {
+      final best = selectBestVideoStream(
+        [
+          option(height: 360),
+          option(height: 1080, container: 'm3u8', isHls: true),
+        ],
+        forDownload: true,
+        preferHls: true,
+      );
+      expect(best?.isHls, isFalse);
+      expect(best?.height, 360);
+    });
+
+    test('preferHls falls back to direct when no HLS exists', () {
+      final best = selectBestVideoStream(
+        [option(height: 360)],
+        forDownload: false,
+        preferHls: true,
+      );
+      expect(best?.height, 360);
+    });
+
+    test('extractHlsManifestUrl reads a playable response', () {
+      final url = extractHlsManifestUrl({
+        'playabilityStatus': {'status': 'OK'},
+        'streamingData': {
+          'hlsManifestUrl': 'https://example.com/master.m3u8',
+        },
+      });
+      expect(url.toString(), 'https://example.com/master.m3u8');
+    });
+
+    test('extractHlsManifestUrl rejects unplayable/missing HLS', () {
+      expect(
+        extractHlsManifestUrl({
+          'playabilityStatus': {'status': 'UNPLAYABLE'},
+          'streamingData': {
+            'hlsManifestUrl': 'https://example.com/master.m3u8',
+          },
+        }),
+        isNull,
+      );
+      expect(
+        extractHlsManifestUrl({
+          'playabilityStatus': {'status': 'OK'},
+          'streamingData': <String, dynamic>{},
+        }),
+        isNull,
+      );
+      expect(extractHlsManifestUrl(const {}), isNull);
+    });
+
+    test('iOS client order puts Apple HLS clients first', () {
+      String nameOf(dynamic client) =>
+          client.payload['context']['client']['clientName'] as String;
+      final iosNames = videoPlaybackClients(ios: true).map(nameOf).toList();
+      expect(iosNames.first, 'VISIONOS');
+      expect(iosNames[1], 'IOS');
+      expect(
+        iosNames.indexOf('ANDROID'),
+        greaterThan(iosNames.indexOf('IOS')),
+      );
+      final defaultNames = videoPlaybackClients().map(nameOf).toList();
+      expect(defaultNames.first, 'ANDROID');
+    });
+  });
 }
