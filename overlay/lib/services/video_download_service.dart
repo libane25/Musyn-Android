@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:newpipeextractor_dart/newpipeextractor_dart.dart';
 import 'package:musyn/constants/clients.dart';
 import 'package:musyn/services/download_transfer.dart';
 import 'package:musyn/services/logger_service.dart';
@@ -83,12 +84,40 @@ class ResolvedVideoStream {
   const ResolvedVideoStream({
     required this.option,
     required this.headers,
-    required this.client,
+    this.client,
   });
 
   final VideoStreamOption option;
   final Map<String, String> headers;
-  final YoutubeApiClient client;
+
+  /// InnerTube client that minted [option]'s URL, when resolved through
+  /// youtube_explode_dart. Null for NewPipeExtractor streams, which are
+  /// fetched over plain HTTP instead.
+  final YoutubeApiClient? client;
+}
+
+/// Height in pixels parsed from a NewPipeExtractor resolution label such
+/// as `720p60` or `360p`. Returns 0 when the label has no leading number.
+int parseVideoResolutionHeight(String? resolution) {
+  if (resolution == null) return 0;
+  final match = RegExp(r'^\s*(\d+)').firstMatch(resolution);
+  return match == null ? 0 : int.parse(match.group(1)!);
+}
+
+/// Normalizes a NewPipeExtractor format suffix/name (e.g. `mp4`,
+/// `MPEG_4`, `webm`) to a container usable as a file extension.
+String normalizeVideoContainer(String? formatSuffix, String? formatName) {
+  for (final raw in [formatSuffix, formatName]) {
+    if (raw == null) continue;
+    final value = raw.toLowerCase().replaceAll('.', '').trim();
+    if (value.isEmpty) continue;
+    if (value.contains('mp4') || value.contains('mpeg')) return 'mp4';
+    if (value.contains('webm')) return 'webm';
+    if (value.contains('3gp')) return '3gp';
+    final cleaned = value.replaceAll(RegExp(r'[^a-z0-9]'), '');
+    if (cleaned.isNotEmpty) return cleaned;
+  }
+  return 'mp4';
 }
 
 /// Picks the best muxed stream.
@@ -416,6 +445,15 @@ class VideoDownloadService {
     String videoId, {
     required bool forDownload,
   }) async {
+    // NewPipeExtractor first: it is the extraction method NewPipe/YMusic
+    // style apps use, and its muxed stream URLs are served on-device
+    // where direct InnerTube muxed URLs get rejected. The InnerTube
+    // client chain below remains as a fallback.
+    final viaNewPipe = await _resolveViaNewPipe(
+      videoId,
+      forDownload: forDownload,
+    );
+    if (viaNewPipe != null) return viaNewPipe;
     Object? lastError;
     final clients = videoPlaybackClients();
     for (final client in clients) {
@@ -463,6 +501,116 @@ class VideoDownloadService {
       }
     }
     throw lastError ?? StateError('No video stream available');
+  }
+
+  /// Headers sent with NewPipeExtractor stream URLs, for validation,
+  /// playback and download alike. The URLs are not bound to an InnerTube
+  /// client identity, so a plain browser user-agent is enough.
+  static const Map<String, String> _newPipeHeaders = {
+    'User-Agent':
+        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
+  };
+
+  /// Resolves a muxed stream through NewPipeExtractor (Android only).
+  /// Returns null on any failure so [resolveStream] can fall back to the
+  /// InnerTube client chain.
+  Future<ResolvedVideoStream?> _resolveViaNewPipe(
+    String videoId, {
+    required bool forDownload,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      final video = await VideoExtractor.getStream(
+        'https://www.youtube.com/watch?v=$videoId',
+      ).timeout(const Duration(seconds: 30));
+      final options = <VideoStreamOption>[];
+      for (final stream in video.videoStreams) {
+        final rawUrl = stream.url;
+        if (rawUrl == null || rawUrl.isEmpty) continue;
+        final url = Uri.tryParse(rawUrl);
+        if (url == null || !url.hasScheme) continue;
+        final height = parseVideoResolutionHeight(stream.resolution);
+        options.add(
+          VideoStreamOption(
+            url: url,
+            width: height * 16 ~/ 9,
+            height: height,
+            container: normalizeVideoContainer(
+              stream.formatSuffix,
+              stream.formatName,
+            ),
+            qualityLabel: stream.resolution ?? '',
+            sizeBytes: 0,
+            bitrateKbps: 0,
+          ),
+        );
+      }
+      if (options.isEmpty && !forDownload) {
+        final hlsUrl = video.videoInfo.hlsUrl;
+        final url = hlsUrl == null ? null : Uri.tryParse(hlsUrl);
+        if (url != null && url.hasScheme) {
+          options.add(
+            VideoStreamOption(
+              url: url,
+              width: 0,
+              height: 0,
+              container: 'm3u8',
+              qualityLabel: 'HLS',
+              sizeBytes: 0,
+              bitrateKbps: 0,
+              isHls: true,
+            ),
+          );
+        }
+      }
+      final selected = selectBestVideoStream(
+        options,
+        forDownload: forDownload,
+      );
+      if (selected == null) {
+        logger.log('NewPipeExtractor for $videoId: no muxed stream');
+        return null;
+      }
+      final status = await _validateStreamUrl(selected, _newPipeHeaders);
+      if (status != null) {
+        logger.log('NewPipeExtractor stream for $videoId '
+            'failed validation: HTTP $status');
+        return null;
+      }
+      logger.log('Video stream via NewPipeExtractor for $videoId: '
+          '${selected.qualityLabel} ${selected.container}'
+          '${selected.isHls ? ' HLS' : ''}');
+      return ResolvedVideoStream(option: selected, headers: _newPipeHeaders);
+    } catch (error) {
+      logger.log('NewPipeExtractor failed for $videoId: $error');
+      return null;
+    }
+  }
+
+  /// Plain HTTP byte stream for downloading a NewPipeExtractor stream,
+  /// which has no youtube_explode_dart [StreamInfo] to fetch through.
+  Stream<List<int>> _httpDownloadBytes(
+    Uri url,
+    Map<String, String> headers,
+  ) async* {
+    final client = http.Client();
+    try {
+      final request = http.Request('GET', url)..headers.addAll(headers);
+      final response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 30));
+      if (response.statusCode != 200 && response.statusCode != 206) {
+        await response.stream.listen((_) {}).cancel();
+        throw HttpException(
+          'Video download rejected (HTTP ${response.statusCode})',
+          uri: url,
+        );
+      }
+      yield* response.stream;
+    } finally {
+      client.close();
+    }
   }
 
   /// Probes [option]'s URL with the headers it is bound to. Returns null
@@ -526,7 +674,6 @@ class VideoDownloadService {
       );
       final option = resolved.option;
       final info = option.info;
-      if (info == null) throw StateError('Stream cannot be downloaded');
       final dir = await videosDirectory();
       final fileName = sanitizeVideoFileName(
         video.title,
@@ -534,10 +681,11 @@ class VideoDownloadService {
         option.container,
       );
       final destination = File('${dir.path}/$fileName');
-      final bytes = ytClient.videos.streams.get(
-        info,
-        ytClient: resolved.client,
-      );
+      // InnerTube streams download through youtube_explode_dart;
+      // NewPipeExtractor streams (no StreamInfo/client) over plain HTTP.
+      final bytes = (info != null && resolved.client != null)
+          ? ytClient.videos.streams.get(info, ytClient: resolved.client)
+          : _httpDownloadBytes(option.url, resolved.headers);
       await writeDownloadAtomically(
         destination: destination,
         bytes: bytes,
