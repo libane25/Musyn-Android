@@ -2,15 +2,15 @@ import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
 import 'package:musyn/screens/video_player_page.dart';
-import 'package:musyn/services/download_transfer.dart';
 import 'package:musyn/services/logger_service.dart';
 import 'package:musyn/services/video_download_service.dart';
 import 'package:musyn/theme/app_themes.dart';
-import 'package:musyn/utilities/flutter_toast.dart';
 import 'package:musyn/widgets/content_state.dart';
 import 'package:musyn/widgets/mini_player_bottom_space.dart';
 import 'package:musyn/widgets/section_header.dart';
+import 'package:musyn/widgets/video_download_sheet.dart';
 
 /// YouTube video search + offline video downloads. Music downloads live on
 /// their own page; this is the video counterpart.
@@ -77,6 +77,7 @@ class _VideosPageState extends State<VideosPage> {
   }
 
   void _openPlayer(MusynVideo video, {DownloadedVideo? downloaded}) {
+    HapticFeedback.selectionClick();
     unawaited(
       Navigator.of(context).push(
         CupertinoPageRoute<void>(
@@ -86,32 +87,8 @@ class _VideosPageState extends State<VideosPage> {
     );
   }
 
-  Future<void> _download(MusynVideo video) async {
-    try {
-      await _service.download(video);
-      if (mounted) {
-        showToast(
-          context,
-          'Video saved for offline',
-          icon: CupertinoIcons.arrow_down_circle_fill,
-        );
-      }
-    } on DownloadCancelled {
-      if (mounted) showToast(context, 'Download cancelled');
-    } catch (error, stackTrace) {
-      logger.log(
-        'Video download failed for ${video.id}',
-        error: error,
-        stackTrace: stackTrace,
-      );
-      if (mounted) {
-        showToast(
-          context,
-          'Video download failed',
-          icon: CupertinoIcons.exclamationmark_circle,
-        );
-      }
-    }
+  void _download(MusynVideo video) {
+    unawaited(showVideoDownloadSheet(context, video: video));
   }
 
   void _confirmDelete(DownloadedVideo video) {
@@ -124,7 +101,7 @@ class _VideosPageState extends State<VideosPage> {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
-          message: const Text('Delete this downloaded video?'),
+          message: Text('Delete this downloaded ${video.isAudio ? 'audio' : 'video'}?'),
           actions: [
             CupertinoActionSheetAction(
               isDestructiveAction: true,
@@ -150,6 +127,7 @@ class _VideosPageState extends State<VideosPage> {
     return CupertinoPageScaffold(
       backgroundColor: musynCanvas(isDark),
       child: CustomScrollView(
+        cacheExtent: 600,
         physics: const BouncingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics(),
         ),
@@ -268,6 +246,8 @@ class _VideosPageState extends State<VideosPage> {
             width: 128,
             height: 72,
             fit: BoxFit.cover,
+            memCacheWidth: 384,
+            fadeInDuration: const Duration(milliseconds: 200),
             placeholder: (_, _) => const ColoredBox(
               color: CupertinoColors.systemGrey5,
               child: SizedBox(width: 128, height: 72),
@@ -363,7 +343,7 @@ class _VideosPageState extends State<VideosPage> {
         children: [
           _thumbnail(
             video.thumbnailUrl,
-            badge: formatVideoDuration(video.durationSeconds),
+            badge: video.isAudio ? 'AUDIO' : formatVideoDuration(video.durationSeconds),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -386,6 +366,7 @@ class _VideosPageState extends State<VideosPage> {
                     if (video.author.isNotEmpty) video.author,
                     formatVideoBytes(video.sizeBytes),
                     if (video.qualityLabel.isNotEmpty) video.qualityLabel,
+                    if (video.isAudio) 'Audio',
                   ].join(' · '),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -466,9 +447,7 @@ class _VideosPageState extends State<VideosPage> {
               padding: EdgeInsets.zero,
               onPressed: state != null
                   ? () => _service.cancelDownload(video.id)
-                  : isSaved
-                  ? null
-                  : () => unawaited(_download(video)),
+                  : () => _download(video),
               child: Icon(
                 state != null
                     ? CupertinoIcons.xmark_circle
