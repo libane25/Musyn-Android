@@ -166,11 +166,12 @@ class _LibraryPageState extends State<LibraryPage> {
             ValueListenableBuilder<List<DownloadedVideo>>(
               valueListenable: VideoDownloadService.instance.downloaded,
               builder: (context, videos, _) {
+                final count = videos.where((v) => !v.isAudio).length;
                 return PlaylistBar(
                   'Videos',
-                  subtitle: videos.isEmpty
+                  subtitle: count == 0
                       ? 'Search, watch and download'
-                      : '${videos.length} downloaded',
+                      : '$count downloaded',
                   onPressed: () =>
                       context.push(NavigationPaths.videosPath(context)),
                   cubeIcon: CupertinoIcons.play_rectangle_fill,
