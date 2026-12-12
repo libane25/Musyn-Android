@@ -212,4 +212,99 @@ void main() {
       expect(formatVideoDuration(3725), '1:02:05');
     });
   });
+
+  group('chunked download planning', () {
+    test('planDownloadChunk ranges and completion', () {
+      expect(planDownloadChunk(0, chunkBytes: 100), (start: 0, end: 99));
+      expect(
+        planDownloadChunk(100, totalBytes: 250, chunkBytes: 100),
+        (start: 100, end: 199),
+      );
+      expect(
+        planDownloadChunk(200, totalBytes: 250, chunkBytes: 100),
+        (start: 200, end: 249),
+      );
+      expect(planDownloadChunk(250, totalBytes: 250), isNull);
+      expect(planDownloadChunk(300, totalBytes: 250), isNull);
+    });
+
+    test('parseContentRangeTotal', () {
+      expect(parseContentRangeTotal('bytes 0-1023/123456'), 123456);
+      expect(parseContentRangeTotal('bytes 0-1023/*'), isNull);
+      expect(parseContentRangeTotal(null), isNull);
+      expect(parseContentRangeTotal('garbage'), isNull);
+    });
+
+    test('normalizeAudioContainer prefers m4a', () {
+      expect(normalizeAudioContainer('m4a', null), 'm4a');
+      expect(normalizeAudioContainer(null, 'MPEG_4'), 'm4a');
+      expect(normalizeAudioContainer('webm', null), 'webm');
+      expect(normalizeAudioContainer(null, null), 'm4a');
+    });
+  });
+
+  group('download options sorting', () {
+    VideoDownloadOption opt(
+      String kind,
+      int height,
+      String container,
+      double bitrate,
+    ) => VideoDownloadOption(
+      kind: kind,
+      label: kind,
+      resolved: ResolvedVideoStream(
+        option: VideoStreamOption(
+          url: Uri.parse('https://example.com/$kind$height.$container'),
+          width: height * 16 ~/ 9,
+          height: height,
+          container: container,
+          qualityLabel: '${height}p',
+          sizeBytes: 0,
+          bitrateKbps: bitrate,
+        ),
+        headers: const {},
+      ),
+    );
+
+    test('videos first by height, then audio m4a by bitrate', () {
+      final sorted = sortDownloadOptions([
+        opt(DownloadedVideo.kindAudio, 0, 'webm', 160),
+        opt(DownloadedVideo.kindVideo, 360, 'mp4', 800),
+        opt(DownloadedVideo.kindAudio, 0, 'm4a', 128),
+        opt(DownloadedVideo.kindVideo, 720, 'webm', 2000),
+        opt(DownloadedVideo.kindVideo, 720, 'mp4', 1800),
+      ]);
+      expect(
+        sorted.map((o) => '${o.kind}/${o.resolved.option.container}'),
+        ['video/mp4', 'video/webm', 'video/mp4', 'audio/m4a', 'audio/webm'],
+      );
+      expect(sorted.first.resolved.option.height, 720);
+    });
+  });
+
+  group('registry kind', () {
+    test('audio kind round-trips, old entries default to video', () {
+      const audio = DownloadedVideo(
+        id: 'abc123',
+        title: 'A video',
+        author: 'Channel',
+        thumbnailUrl: '',
+        fileName: 'A video (audio) [abc123].m4a',
+        sizeBytes: 1000,
+        downloadedAtMs: 1700000000000,
+        qualityLabel: 'Audio · M4A 128 kbps',
+        kind: DownloadedVideo.kindAudio,
+      );
+      final decoded = decodeDownloadedVideos(encodeDownloadedVideos([audio]));
+      expect(decoded.single.kind, DownloadedVideo.kindAudio);
+      expect(decoded.single.isAudio, isTrue);
+
+      final legacy = decodeDownloadedVideos(
+        '[{"id":"x1","title":"Old","fileName":"Old [x1].mp4",'
+        '"sizeBytes":5,"downloadedAtMs":1}]',
+      );
+      expect(legacy.single.kind, DownloadedVideo.kindVideo);
+      expect(legacy.single.isAudio, isFalse);
+    });
+  });
 }
