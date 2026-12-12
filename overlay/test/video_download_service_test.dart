@@ -102,6 +102,26 @@ void main() {
     });
   });
 
+  group('NewPipeExtractor stream parsing', () {
+    test('parseVideoResolutionHeight reads leading height', () {
+      expect(parseVideoResolutionHeight('720p60'), 720);
+      expect(parseVideoResolutionHeight('360p'), 360);
+      expect(parseVideoResolutionHeight('144p'), 144);
+      expect(parseVideoResolutionHeight(null), 0);
+      expect(parseVideoResolutionHeight(''), 0);
+      expect(parseVideoResolutionHeight('unknown'), 0);
+    });
+
+    test('normalizeVideoContainer maps format suffix/name', () {
+      expect(normalizeVideoContainer('mp4', 'MPEG_4'), 'mp4');
+      expect(normalizeVideoContainer(null, 'MPEG_4'), 'mp4');
+      expect(normalizeVideoContainer('.webm', null), 'webm');
+      expect(normalizeVideoContainer('3gp', null), '3gp');
+      expect(normalizeVideoContainer(null, null), 'mp4');
+      expect(normalizeVideoContainer('', ''), 'mp4');
+    });
+  });
+
   group('videoPlaybackClients', () {
     String? clientName(dynamic client) =>
         client.payload['context']?['client']?['clientName']?.toString();
