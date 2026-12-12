@@ -18,6 +18,11 @@ jobs:
 
       - name: Unpack Android port
         run: unzip -q Musyn-Android-port.zip -d port
+      - name: Apply source overlay
+        run: |
+          if [ -d overlay ]; then
+            cp -r overlay/. port/Musyn-main/
+          fi
 
       - name: Set up Java
         uses: actions/setup-java@v4
