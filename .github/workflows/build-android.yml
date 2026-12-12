@@ -76,5 +76,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp port/Musyn-main/build/app/outputs/flutter-apk/app-release.apk Musyn-0.4.0-arm64.apk
-          gh release create v0.4.0 Musyn-0.4.0-arm64.apk --title "Musyn 0.4.0" --notes "Video player and video downloader: search YouTube videos from Library > Videos, stream fullscreen, or download for offline playback." || gh release upload v0.4.0 Musyn-0.4.0-arm64.apk --clobber
+          VERSION=$(grep '^version:' overlay/pubspec.yaml | awk '{print $2}' | cut -d+ -f1)
+          cp port/Musyn-main/build/app/outputs/flutter-apk/app-release.apk "Musyn-$VERSION-arm64.apk"
+          gh release create "v$VERSION" "Musyn-$VERSION-arm64.apk" --title "Musyn $VERSION" --notes "Musyn Android ARM64 APK. Videos: search YouTube videos in Search > Videos or Library > Videos, stream fullscreen, or download for offline playback." || gh release upload "v$VERSION" "Musyn-$VERSION-arm64.apk" --clobber
