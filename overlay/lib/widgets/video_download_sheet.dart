@@ -9,9 +9,10 @@ import 'package:musyn/theme/app_themes.dart';
 import 'package:musyn/utilities/flutter_toast.dart';
 
 /// Download options sheet for a YouTube video: pick a video quality
-/// (MP4/WebM) or audio only (M4A/WebM). Options are resolved when the
-/// sheet opens (spinner while loading); tapping one starts the
-/// download and closes the sheet, progress shows on the row/player.
+/// (MP4/WebM, saved under Videos) or audio only (M4A/WebM, saved as a
+/// song under Downloaded Songs). Options are resolved when the sheet
+/// opens (spinner while loading); tapping one starts the download and
+/// closes the sheet, progress shows on the row/player.
 Future<void> showVideoDownloadSheet(
   BuildContext context, {
   required MusynVideo video,
@@ -135,7 +136,13 @@ Widget _optionRow(
         const SizedBox(width: 12),
         Expanded(
           child: Text(
-            alreadySaved ? '${option.label} · Saved' : option.label,
+            alreadySaved
+                ? (option.isAudio
+                      ? '${option.label} · Saved in Downloaded Songs'
+                      : '${option.label} · Saved')
+                : (option.isAudio
+                      ? '${option.label} · saves to Downloaded Songs'
+                      : option.label),
             style: TextStyle(
               fontSize: 16,
               color: CupertinoColors.label.resolveFrom(sheetContext),
@@ -158,7 +165,9 @@ Future<void> _startDownload(
     if (context.mounted) {
       showToast(
         context,
-        option.isAudio ? 'Audio saved for offline' : 'Video saved for offline',
+        option.isAudio
+            ? 'Saved to Downloaded Songs'
+            : 'Video saved for offline',
         icon: CupertinoIcons.arrow_down_circle_fill,
       );
     }
