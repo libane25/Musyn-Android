@@ -102,6 +102,29 @@ void main() {
     });
   });
 
+  group('videoPlaybackClients', () {
+    String? clientName(dynamic client) =>
+        client.payload['context']?['client']?['clientName']?.toString();
+
+    test('ANDROID first (its muxed URL is served), then fallbacks', () {
+      final names = videoPlaybackClients().map(clientName).toList();
+      // ANDROID_VR's muxed URL is PO-token enforced (HTTP 403), so it must
+      // not lead; VISIONOS/IOS have no muxed formats, only HLS.
+      expect(names.take(5), [
+        'ANDROID',
+        'ANDROID_VR',
+        'VISIONOS',
+        'IOS',
+        'WEB',
+      ]);
+    });
+
+    test('no duplicate clients', () {
+      final names = videoPlaybackClients().map(clientName).toList();
+      expect(names.toSet(), hasLength(names.length));
+    });
+  });
+
   group('sanitizeVideoFileName', () {
     test('strips unsafe characters and appends the video id', () {
       expect(
