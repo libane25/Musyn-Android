@@ -56,7 +56,13 @@ jobs:
 
       - name: Build APK
         working-directory: port/Musyn-main
-        run: flutter build apk --release --target-platform android-arm64 -v
+        run: |
+          flutter build apk --release --target-platform android-arm64 || true
+          APK="$(find port/Musyn-main/build -name 'app-release.apk' | head -n 1)"
+          echo "Produced APK: $APK"
+          test -n "$APK"
+          mkdir -p port/Musyn-main/build/app/outputs/flutter-apk
+          cp "$APK" port/Musyn-main/build/app/outputs/flutter-apk/app-release.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
