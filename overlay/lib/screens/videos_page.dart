@@ -192,12 +192,15 @@ class _VideosPageState extends State<VideosPage> {
             child: ValueListenableBuilder<List<DownloadedVideo>>(
               valueListenable: _service.downloaded,
               builder: (context, downloaded, _) {
+                // Audio downloads are songs (Downloaded Songs), never
+                // listed here; only video downloads count.
+                final videos = downloaded.where((v) => !v.isAudio).toList();
                 return Padding(
                   padding: const EdgeInsets.fromLTRB(20, 20, 20, 4),
                   child: SectionHeader(
-                    title: downloaded.isEmpty
+                    title: videos.isEmpty
                         ? 'Downloaded videos'
-                        : 'Downloaded videos · ${downloaded.length}',
+                        : 'Downloaded videos · ${videos.length}',
                   ),
                 );
               },
@@ -207,7 +210,8 @@ class _VideosPageState extends State<VideosPage> {
             child: ValueListenableBuilder<List<DownloadedVideo>>(
               valueListenable: _service.downloaded,
               builder: (context, downloaded, _) {
-                if (downloaded.isEmpty) {
+                final videos = downloaded.where((v) => !v.isAudio).toList();
+                if (videos.isEmpty) {
                   return Padding(
                     padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
                     child: Text(
@@ -224,7 +228,7 @@ class _VideosPageState extends State<VideosPage> {
                 }
                 return Column(
                   children: [
-                    for (final video in downloaded) _downloadedRow(video),
+                    for (final video in videos) _downloadedRow(video),
                   ],
                 );
               },
@@ -441,7 +445,7 @@ class _VideosPageState extends State<VideosPage> {
         return ValueListenableBuilder<List<DownloadedVideo>>(
           valueListenable: _service.downloaded,
           builder: (context, downloaded, _) {
-            final isSaved = downloaded.any((v) => v.id == video.id);
+            final isSaved = downloaded.any((v) => v.id == video.id && !v.isAudio);
             final state = active[video.id];
             return CupertinoButton(
               padding: EdgeInsets.zero,
