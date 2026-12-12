@@ -32,6 +32,7 @@ import 'package:musyn/widgets/playlist_bar.dart';
 import 'package:musyn/widgets/section_header.dart';
 import 'package:musyn/widgets/song_actions_sheet.dart';
 import 'package:musyn/widgets/song_tile.dart';
+import 'package:musyn/widgets/video_download_sheet.dart';
 
 export 'package:musyn/services/discovery_state.dart' show searchHistoryNotifier;
 
@@ -389,6 +390,7 @@ class _SearchPageState extends State<SearchPage> {
               _buildFilterTabs(isDark),
             Expanded(
               child: CustomScrollView(
+                cacheExtent: 600,
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 physics: const BouncingScrollPhysics(
@@ -1013,32 +1015,8 @@ class _SearchPageState extends State<SearchPage> {
     );
   }
 
-  Future<void> _downloadVideo(MusynVideo video) async {
-    try {
-      await VideoDownloadService.instance.download(video);
-      if (mounted) {
-        showToast(
-          context,
-          'Video saved for offline',
-          icon: CupertinoIcons.arrow_down_circle_fill,
-        );
-      }
-    } on DownloadCancelled {
-      if (mounted) showToast(context, 'Download cancelled');
-    } catch (error, stackTrace) {
-      logger.log(
-        'Video download failed for ${video.id}',
-        error: error,
-        stackTrace: stackTrace,
-      );
-      if (mounted) {
-        showToast(
-          context,
-          'Video download failed',
-          icon: CupertinoIcons.exclamationmark_circle,
-        );
-      }
-    }
+  void _downloadVideo(MusynVideo video) {
+    unawaited(showVideoDownloadSheet(context, video: video));
   }
 
   Widget _buildVideoRow(MusynVideo video) {
@@ -1058,6 +1036,8 @@ class _SearchPageState extends State<SearchPage> {
                   width: 128,
                   height: 72,
                   fit: BoxFit.cover,
+                  memCacheWidth: 384,
+                  fadeInDuration: const Duration(milliseconds: 200),
                   placeholder: (_, _) => const ColoredBox(
                     color: CupertinoColors.systemGrey5,
                     child: SizedBox(width: 128, height: 72),
@@ -1163,9 +1143,7 @@ class _SearchPageState extends State<SearchPage> {
                     padding: EdgeInsets.zero,
                     onPressed: state != null
                         ? () => service.cancelDownload(video.id)
-                        : isSaved
-                        ? null
-                        : () => unawaited(_downloadVideo(video)),
+                        : () => _downloadVideo(video),
                     child: Icon(
                       state != null
                           ? CupertinoIcons.xmark_circle
