@@ -46,6 +46,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
   bool _offline = false;
   bool _loading = true;
   String? _error;
+  String? _errorDetail;
   bool _fullscreen = false;
   bool _controlsVisible = true;
   double? _dragSeconds;
@@ -137,6 +138,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     setState(() {
       _loading = true;
       _error = null;
+      _errorDetail = null;
     });
     try {
       await _service.load();
@@ -167,6 +169,9 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
           _error =
               'Could not load this video. Check your connection and '
               'try again.';
+          _errorDetail = error is _VideoLoadException
+              ? error.detail
+              : '$error';
         });
       }
     }
@@ -199,38 +204,67 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
   }
 
   Future<void> _loadStreaming(int token) async {
-    final resolved = await _service.resolveStream(
+    // Try each resolved candidate in turn: a stream can resolve and
+    // validate yet still be rejected by the platform player
+    // (AVPlayer/ExoPlayer), so one failure must not end playback
+    // when another client/stream type might work.
+    final failures = <String>[];
+    await for (final resolved in _service.playbackCandidates(
       widget.video.id,
-      forDownload: false,
-    );
-    if (!mounted || token != _loadToken) return;
-    final controller = VideoPlayerController.networkUrl(
-      resolved.option.url,
-      httpHeaders: resolved.headers,
-    );
-    try {
-      await controller.initialize();
-    } catch (_) {
-      await controller.dispose();
-      rethrow;
-    }
-    if (!mounted || token != _loadToken) {
-      await controller.dispose();
+    )) {
+      if (!mounted || token != _loadToken) return;
+      final label = resolved.sourceLabel.isEmpty
+          ? resolved.option.container.toUpperCase()
+          : resolved.sourceLabel;
+      final controller = VideoPlayerController.networkUrl(
+        resolved.option.url,
+        httpHeaders: resolved.headers,
+        formatHint: isHlsOption(resolved.option) ? VideoFormat.hls : null,
+      );
+      try {
+        await controller.initialize().timeout(
+          const Duration(seconds: 25),
+        );
+        if (controller.value.hasError) {
+          throw StateError(
+            controller.value.errorDescription ?? 'player error',
+          );
+        }
+      } catch (error) {
+        failures.add('$label: $error');
+        logger.log(
+          'Video candidate $label failed for ${widget.video.id}: $error',
+        );
+        await controller.dispose();
+        continue;
+      }
+      if (!mounted || token != _loadToken) {
+        await controller.dispose();
+        return;
+      }
+      final previous = _controller;
+      previous?.removeListener(_onControllerChanged);
+      if (previous != null) unawaited(previous.dispose());
+      _controller = controller..addListener(_onControllerChanged);
+      _offline = false;
+      _qualityLabel = resolved.option.qualityLabel.isEmpty
+          ? null
+          : resolved.option.qualityLabel;
+      await controller.play();
+      if (mounted && token == _loadToken) {
+        setState(() => _loading = false);
+        _scheduleHideControls();
+      }
       return;
     }
-    final previous = _controller;
-    previous?.removeListener(_onControllerChanged);
-    if (previous != null) unawaited(previous.dispose());
-    _controller = controller..addListener(_onControllerChanged);
-    _offline = false;
-    _qualityLabel = resolved.option.qualityLabel.isEmpty
-        ? null
-        : resolved.option.qualityLabel;
-    await controller.play();
-    if (mounted && token == _loadToken) {
-      setState(() => _loading = false);
-      _scheduleHideControls();
-    }
+    final resolveErrors = _service.lastPlaybackResolveErrors;
+    throw _VideoLoadException(
+      [
+        ...failures,
+        for (final e in resolveErrors)
+          if (!failures.any((f) => f.startsWith(e.split(':').first))) e,
+      ].join('\n'),
+    );
   }
 
   void _onControllerChanged() {
@@ -707,6 +741,19 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: CupertinoColors.white),
               ),
+              if (_errorDetail != null && _errorDetail!.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _errorDetail!,
+                  textAlign: TextAlign.center,
+                  maxLines: 6,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: CupertinoColors.systemGrey2,
+                    fontSize: 11,
+                  ),
+                ),
+              ],
               const SizedBox(height: 12),
               CupertinoButton.filled(
                 onPressed: () => unawaited(_load()),
@@ -801,4 +848,16 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
       ],
     );
   }
+}
+
+
+/// Playback failure carrying a per-candidate diagnostic detail,
+/// shown small under the error message.
+class _VideoLoadException implements Exception {
+  const _VideoLoadException(this.detail);
+
+  final String detail;
+
+  @override
+  String toString() => detail.isEmpty ? 'Video load failed' : detail;
 }
