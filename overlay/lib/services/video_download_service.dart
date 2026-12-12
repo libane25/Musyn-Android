@@ -318,6 +318,15 @@ List<YoutubeApiClient> videoPlaybackClients({bool ios = false}) {
   ];
 }
 
+/// Parses signatureTimestamp (STS) and visitorData out of a watch
+/// page's ytCfg blob. Pure, for unit tests.
+({String? sts, String? visitorData}) parseWatchPageTokens(String html) {
+  final sts = RegExp(r'"STS":(\d+)').firstMatch(html)?.group(1);
+  final visitorData =
+      RegExp(r'"visitorData":"([^"]+)"').firstMatch(html)?.group(1);
+  return (sts: sts, visitorData: visitorData);
+}
+
 /// Extracts the HLS master manifest URL from an InnerTube player
 /// response, or null when the video is not playable or the client
 /// returned no HLS manifest. Pure, for unit tests.
@@ -700,10 +709,16 @@ class VideoDownloadService {
       );
     }
 
+    // Ciphered formats (e.g. TV/MWEB/WEB clients without deciphering)
+    // carry empty/hostless URLs; using one throws
+    // "Invalid argument(s): No host specified in URI" downstream.
+    bool usable(StreamInfo stream) =>
+        stream.url.hasScheme && stream.url.host.isNotEmpty;
     return [
-      for (final stream in manifest.muxed) option(stream, isHls: false),
+      for (final stream in manifest.muxed)
+        if (usable(stream)) option(stream, isHls: false),
       for (final stream in manifest.hls.whereType<HlsMuxedStreamInfo>())
-        option(stream, isHls: true),
+        if (usable(stream)) option(stream, isHls: true),
     ];
   }
 
@@ -756,8 +771,37 @@ class VideoDownloadService {
 
     final isIos = !kIsWeb && Platform.isIOS;
     if (isIos) {
-      for (final client in [YoutubeApiClient.visionOs, YoutubeApiClient.ios]) {
-        final viaHls = await _resolveIosHlsClient(videoId, client, errors);
+      // HLS-capable clients, best first. Verified from VM 2026-12-12:
+      // VISIONOS and IOS return hlsManifestUrl directly; WEB (safari)
+      // returns it only with signatureTimestamp + visitor id from the
+      // watch page. TVHTML5/MWEB return ciphered formats and no HLS,
+      // TVHTML5_SIMPLY_EMBEDDED_PLAYER is unsupported, WEB_CREATOR and
+      // MEDIA_CONNECT_FRONTEND require login — none are HLS candidates.
+      // IOS is tried with and without visitorData: on-device it
+      // returned playability OK but no manifest with visitorData.
+      final hlsAttempts = <Future<ResolvedVideoStream?> Function()>[
+        () => _resolveHlsClient(videoId, YoutubeApiClient.visionOs, errors),
+        () => _resolveHlsClient(
+              videoId,
+              YoutubeApiClient.safari,
+              errors,
+              withWatchPageTokens: true,
+            ),
+        () => _resolveHlsClient(
+              videoId,
+              YoutubeApiClient.ios,
+              errors,
+              withVisitorData: true,
+            ),
+        () => _resolveHlsClient(
+              videoId,
+              YoutubeApiClient.ios,
+              errors,
+              label: 'IOS(noVD)',
+            ),
+      ];
+      for (final attempt in hlsAttempts) {
+        final viaHls = await attempt();
         if (viaHls != null && seenUrls.add(viaHls.option.url.toString())) {
           yielded++;
           yield viaHls;
@@ -892,12 +936,15 @@ class VideoDownloadService {
   /// segments are served without client-bound headers, so no
   /// httpHeaders are passed to the player. Returns null on any
   /// failure so [resolveStream] can fall back to the generic chain.
-  Future<ResolvedVideoStream?> _resolveIosHlsClient(
+  Future<ResolvedVideoStream?> _resolveHlsClient(
     String videoId,
     YoutubeApiClient client,
-    List<String> errors,
-  ) async {
-    final clientName =
+    List<String> errors, {
+    bool withVisitorData = false,
+    bool withWatchPageTokens = false,
+    String? label,
+  }) async {
+    final clientName = label ??
         client.payload['context']?['client']?['clientName']?.toString() ??
         'unknown';
     try {
@@ -907,7 +954,7 @@ class VideoDownloadService {
       // X-Youtube-Client-Name, Sec-Fetch-Mode, and visitorData in the
       // context for the IOS client.
       final payload = Map<String, dynamic>.from(client.payload);
-      if (clientName == 'IOS') {
+      if (withVisitorData) {
         final visitorData = await _extractVisitorData(client);
         if (visitorData != null) {
           final context = Map<String, dynamic>.from(
@@ -937,16 +984,35 @@ class VideoDownloadService {
           requestHeaders['X-Youtube-Client-Version'] = version.toString();
         }
       }
+      final body = <String, dynamic>{
+        ...payload,
+        'videoId': videoId,
+        'contentCheckOk': true,
+        'racyCheckOk': true,
+      };
+      if (withWatchPageTokens) {
+        // WEB/TV-family clients answer UNPLAYABLE ("page needs to be
+        // reloaded") without signatureTimestamp; with it, WEB returns
+        // an HLS manifest. Tokens come from the watch page ytCfg,
+        // same as youtube_explode_dart's getPlayerResponse.
+        final tokens = await _fetchWatchPageTokens(videoId);
+        if (tokens.sts != null) {
+          body['playbackContext'] = {
+            'contentPlaybackContext': {
+              'html5Preference': 'HTML5_PREF_WANTS',
+              'signatureTimestamp': tokens.sts,
+            },
+          };
+        }
+        if (tokens.visitorData != null) {
+          requestHeaders['X-Goog-Visitor-Id'] = tokens.visitorData!;
+        }
+      }
       final response = await http
           .post(
             Uri.parse(client.apiUrl),
             headers: requestHeaders,
-            body: jsonEncode({
-              ...payload,
-              'videoId': videoId,
-              'contentCheckOk': true,
-              'racyCheckOk': true,
-            }),
+            body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 15));
       if (response.statusCode != 200) {
@@ -1037,6 +1103,36 @@ class VideoDownloadService {
     } catch (error) {
       logger.log('visitorData extraction failed: $error');
       return null;
+    }
+  }
+
+  ({String? sts, String? visitorData})? _watchPageTokens;
+
+  /// signatureTimestamp + visitorData from the watch page ytCfg,
+  /// cached per session. Best-effort: nulls on any failure.
+  Future<({String? sts, String? visitorData})> _fetchWatchPageTokens(
+    String videoId,
+  ) async {
+    final cached = _watchPageTokens;
+    if (cached != null) return cached;
+    try {
+      final response = await http
+          .get(
+            Uri.parse('https://www.youtube.com/watch?v=$videoId'),
+            headers: const {
+              'User-Agent':
+                  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                      'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+                      'Version/15.5 Safari/605.1.15',
+              'Accept-Language': 'en-US',
+            },
+          )
+          .timeout(const Duration(seconds: 15));
+      final tokens = parseWatchPageTokens(response.body);
+      return _watchPageTokens = tokens;
+    } catch (error) {
+      logger.log('Watch page token fetch failed: $error');
+      return (sts: null, visitorData: null);
     }
   }
 
@@ -1397,6 +1493,7 @@ class VideoDownloadService {
           );
         }
         for (final stream in manifest.audioOnly) {
+          if (!stream.url.hasScheme || stream.url.host.isEmpty) continue;
           final container = normalizeAudioContainer(
             stream.container.name,
             null,
