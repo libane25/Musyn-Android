@@ -7,7 +7,7 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -71,3 +71,10 @@ jobs:
           name: Musyn-Android-ARM64
           path: port/Musyn-main/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp port/Musyn-main/build/app/outputs/flutter-apk/app-release.apk Musyn-0.4.0-arm64.apk
+          gh release create v0.4.0 Musyn-0.4.0-arm64.apk --title "Musyn 0.4.0" --notes "Video player and video downloader: search YouTube videos from Library > Videos, stream fullscreen, or download for offline playback." || gh release upload v0.4.0 Musyn-0.4.0-arm64.apk --clobber
