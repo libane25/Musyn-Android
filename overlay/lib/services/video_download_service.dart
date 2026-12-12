@@ -87,6 +87,7 @@ class ResolvedVideoStream {
     required this.option,
     required this.headers,
     this.client,
+    this.sourceLabel = '',
   });
 
   final VideoStreamOption option;
@@ -96,7 +97,27 @@ class ResolvedVideoStream {
   /// youtube_explode_dart. Null for NewPipeExtractor streams, which are
   /// fetched over plain HTTP instead.
   final YoutubeApiClient? client;
+
+  /// Short diagnostic label, e.g. `IOS HLS` or `ANDROID MP4 360p`.
+  /// Shown in the player's error detail so a screenshot identifies
+  /// which candidate failed.
+  final String sourceLabel;
 }
+
+/// Diagnostic label for a resolved candidate. Pure, for unit tests.
+String streamSourceLabel(String source, VideoStreamOption option) {
+  final kind = option.isHls ? 'HLS' : option.container.toUpperCase();
+  final quality = option.qualityLabel.trim();
+  return quality.isEmpty || quality == 'HLS'
+      ? '$source $kind'
+      : '$source $kind $quality';
+}
+
+/// Whether [option] should be handed to the player as HLS. Pure.
+bool isHlsOption(VideoStreamOption option) =>
+    option.isHls ||
+    option.container.toLowerCase() == 'm3u8' ||
+    option.url.path.toLowerCase().endsWith('.m3u8');
 
 /// One choice in the download options sheet: a resolved stream plus how
 /// to present it. [kind] is [DownloadedVideo.kindVideo] or
@@ -493,6 +514,10 @@ class VideoDownloadService {
       ValueNotifier<Map<String, VideoDownloadState>>(const {});
 
   final Map<String, DownloadCancellation> _cancellations = {};
+
+  /// Per-client resolution failures from the most recent
+  /// [playbackCandidates] run, for the player's error detail line.
+  List<String> lastPlaybackResolveErrors = const [];
   final Map<String, Future<DownloadedVideo>> _inFlight = {};
   Future<void>? _loadFuture;
   Directory? _videosDir;
@@ -695,6 +720,95 @@ class VideoDownloadService {
     String videoId, {
     required bool forDownload,
   }) async {
+    if (!forDownload) {
+      await for (final candidate in playbackCandidates(videoId)) {
+        return candidate;
+      }
+      throw StateError(
+        'No video stream available'
+        '${lastPlaybackResolveErrors.isEmpty ? '' : ': ${lastPlaybackResolveErrors.join('; ')}'}',
+      );
+    }
+    return _resolveStreamLegacy(videoId, forDownload: true);
+  }
+
+  /// Ordered playback candidates, yielded as each resolves so the
+  /// player can start with the first and fall through to the next
+  /// when the platform player rejects it (initialize error/timeout)
+  /// instead of showing an error immediately. iOS: VISIONOS HLS,
+  /// IOS HLS, then the generic client chain. Android: NewPipe,
+  /// then the chain. Resolution failures are collected in
+  /// [lastPlaybackResolveErrors].
+  Stream<ResolvedVideoStream> playbackCandidates(String videoId) async* {
+    final errors = <String>[];
+    lastPlaybackResolveErrors = errors;
+    final seenUrls = <String>{};
+    var yielded = 0;
+
+    final viaNewPipe = await _resolveViaNewPipe(
+      videoId,
+      forDownload: false,
+    );
+    if (viaNewPipe != null && seenUrls.add(viaNewPipe.option.url.toString())) {
+      yielded++;
+      yield viaNewPipe;
+    }
+
+    final isIos = !kIsWeb && Platform.isIOS;
+    if (isIos) {
+      for (final client in [YoutubeApiClient.visionOs, YoutubeApiClient.ios]) {
+        final viaHls = await _resolveIosHlsClient(videoId, client, errors);
+        if (viaHls != null && seenUrls.add(viaHls.option.url.toString())) {
+          yielded++;
+          yield viaHls;
+        }
+      }
+    }
+
+    for (final client in videoPlaybackClients(ios: isIos)) {
+      if (yielded >= 5) break;
+      final clientName =
+          client.payload['context']?['client']?['clientName']?.toString() ??
+          'unknown';
+      try {
+        final manifest = await ytClient.videos.streams
+            .getManifest(videoId, ytClients: [client])
+            .timeout(const Duration(seconds: 15));
+        final selected = selectBestVideoStream(
+          _optionsFromManifest(manifest),
+          forDownload: false,
+          preferHls: isIos,
+        );
+        if (selected == null) {
+          errors.add('$clientName: no stream');
+          continue;
+        }
+        final headers = headersForClient(client);
+        final status = await _validateStreamUrl(selected, headers);
+        if (status != null) {
+          errors.add('$clientName: HTTP $status');
+          continue;
+        }
+        if (!seenUrls.add(selected.url.toString())) continue;
+        yielded++;
+        yield ResolvedVideoStream(
+          option: selected,
+          headers: headers,
+          client: client,
+          sourceLabel: streamSourceLabel(clientName, selected),
+        );
+      } catch (error) {
+        errors.add('$clientName: $error');
+        logger.log('Video manifest via $clientName failed for $videoId: '
+            '$error');
+      }
+    }
+  }
+
+  Future<ResolvedVideoStream> _resolveStreamLegacy(
+    String videoId, {
+    required bool forDownload,
+  }) async {
     // NewPipeExtractor first: it is the extraction method NewPipe/YMusic
     // style apps use, and its muxed stream URLs are served on-device
     // where direct InnerTube muxed URLs get rejected. The InnerTube
@@ -705,12 +819,6 @@ class VideoDownloadService {
     );
     if (viaNewPipe != null) return viaNewPipe;
     final isIos = !kIsWeb && Platform.isIOS;
-    if (isIos && !forDownload) {
-      // AVPlayer + HLS master manifest from an Apple client is the
-      // reliable iOS path; the generic chain below stays as fallback.
-      final viaHls = await _resolveIosHls(videoId);
-      if (viaHls != null) return viaHls;
-    }
     Object? lastError;
     final clients = videoPlaybackClients(ios: isIos);
     for (final client in clients) {
@@ -757,6 +865,7 @@ class VideoDownloadService {
           option: selected,
           headers: headers,
           client: client,
+          sourceLabel: streamSourceLabel(clientName, selected),
         );
       } catch (error) {
         lastError = error;
@@ -783,83 +892,141 @@ class VideoDownloadService {
   /// segments are served without client-bound headers, so no
   /// httpHeaders are passed to the player. Returns null on any
   /// failure so [resolveStream] can fall back to the generic chain.
-  Future<ResolvedVideoStream?> _resolveIosHls(String videoId) async {
-    for (final client in [YoutubeApiClient.visionOs, YoutubeApiClient.ios]) {
-      final clientName =
-          client.payload['context']?['client']?['clientName']?.toString() ??
-          'unknown';
-      try {
-        final clientContext = client.payload['context']?['client'];
-        final response = await http
-            .post(
-              Uri.parse(client.apiUrl),
-              headers: {
-                ...headersForClient(client),
-                'Content-Type': 'application/json',
-                'Origin': 'https://www.youtube.com',
-                if (clientContext is Map &&
-                    clientContext['clientName'] != null)
-                  'X-Youtube-Client-Name':
-                      clientContext['clientName'].toString(),
-                if (clientContext is Map &&
-                    clientContext['clientVersion'] != null)
-                  'X-Youtube-Client-Version':
-                      clientContext['clientVersion'].toString(),
-              },
-              body: jsonEncode({
-                ...client.payload,
-                'videoId': videoId,
-                'contentCheckOk': true,
-                'racyCheckOk': true,
-              }),
-            )
-            .timeout(const Duration(seconds: 15));
-        if (response.statusCode != 200) {
-          logger.log('iOS HLS via $clientName for $videoId: '
-              'player HTTP ${response.statusCode}');
-          continue;
+  Future<ResolvedVideoStream?> _resolveIosHlsClient(
+    String videoId,
+    YoutubeApiClient client,
+    List<String> errors,
+  ) async {
+    final clientName =
+        client.payload['context']?['client']?['clientName']?.toString() ??
+        'unknown';
+    try {
+      final clientContext = client.payload['context']?['client'];
+      // Match youtube_explode_dart's own player request construction
+      // (VideoController.getPlayerResponse): string client name in
+      // X-Youtube-Client-Name, Sec-Fetch-Mode, and visitorData in the
+      // context for the IOS client.
+      final payload = Map<String, dynamic>.from(client.payload);
+      if (clientName == 'IOS') {
+        final visitorData = await _extractVisitorData(client);
+        if (visitorData != null) {
+          final context = Map<String, dynamic>.from(
+            payload['context'] as Map,
+          );
+          final clientMap = Map<String, dynamic>.from(
+            context['client'] as Map,
+          );
+          clientMap['visitorData'] = visitorData;
+          context['client'] = clientMap;
+          payload['context'] = context;
         }
-        final decoded = jsonDecode(response.body);
-        final manifestUrl = decoded is Map<String, dynamic>
-            ? extractHlsManifestUrl(decoded)
-            : null;
-        if (manifestUrl == null) {
-          logger.log('iOS HLS via $clientName for $videoId: '
-              'no HLS manifest in player response');
-          continue;
-        }
-        final option = VideoStreamOption(
-          url: manifestUrl,
-          width: 0,
-          height: 0,
-          container: 'm3u8',
-          qualityLabel: 'HLS',
-          sizeBytes: 0,
-          bitrateKbps: 0,
-          isHls: true,
-        );
-        // Validate the manifest fetch only; segment URLs inside it are
-        // not probed (AVPlayer fetches them with its own identity).
-        final status = await _validateStreamUrl(
-          option,
-          headersForClient(client),
-        );
-        if (status != null) {
-          logger.log('iOS HLS via $clientName for $videoId '
-              'failed validation: HTTP $status');
-          continue;
-        }
-        logger.log('Video stream via $clientName HLS master for $videoId');
-        return ResolvedVideoStream(
-          option: option,
-          headers: const {},
-          client: client,
-        );
-      } catch (error) {
-        logger.log('iOS HLS via $clientName failed for $videoId: $error');
       }
+      final response = await http
+          .post(
+            Uri.parse(client.apiUrl),
+            headers: {
+              ...headersForClient(client),
+              'Content-Type': 'application/json',
+              'Origin': 'https://www.youtube.com',
+              'Sec-Fetch-Mode': 'navigate',
+              if (clientContext is Map &&
+                  clientContext['clientName'] != null)
+                'X-Youtube-Client-Name':
+                    clientContext['clientName'].toString(),
+              if (clientContext is Map &&
+                  clientContext['clientVersion'] != null)
+                'X-Youtube-Client-Version':
+                    clientContext['clientVersion'].toString(),
+            },
+            body: jsonEncode({
+              ...payload,
+              'videoId': videoId,
+              'contentCheckOk': true,
+              'racyCheckOk': true,
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) {
+        errors.add('$clientName HLS: player HTTP ${response.statusCode}');
+        logger.log('iOS HLS via $clientName for $videoId: '
+            'player HTTP ${response.statusCode}');
+        return null;
+      }
+      final decoded = jsonDecode(response.body);
+      final manifestUrl = decoded is Map<String, dynamic>
+          ? extractHlsManifestUrl(decoded)
+          : null;
+      if (manifestUrl == null) {
+        final status = decoded is Map
+            ? (decoded['playabilityStatus'] as Map?)?['status']
+            : null;
+        errors.add('$clientName HLS: no manifest'
+            '${status == null ? '' : ' ($status)'}');
+        logger.log('iOS HLS via $clientName for $videoId: '
+            'no HLS manifest in player response ($status)');
+        return null;
+      }
+      final option = VideoStreamOption(
+        url: manifestUrl,
+        width: 0,
+        height: 0,
+        container: 'm3u8',
+        qualityLabel: 'HLS',
+        sizeBytes: 0,
+        bitrateKbps: 0,
+        isHls: true,
+      );
+      final status = await _validateStreamUrl(
+        option,
+        headersForClient(client),
+      );
+      if (status != null) {
+        errors.add('$clientName HLS: manifest HTTP $status');
+        logger.log('iOS HLS via $clientName for $videoId '
+            'failed validation: HTTP $status');
+        return null;
+      }
+      logger.log('Video stream via $clientName HLS master for $videoId');
+      return ResolvedVideoStream(
+        option: option,
+        headers: const {},
+        client: client,
+        sourceLabel: '$clientName HLS',
+      );
+    } catch (error) {
+      errors.add('$clientName HLS: $error');
+      logger.log('iOS HLS via $clientName failed for $videoId: $error');
+      return null;
     }
-    return null;
+  }
+
+  String? _visitorData;
+
+  /// Same visitorData extraction youtube_explode_dart performs for
+  /// the IOS client. Best-effort: null on any failure.
+  Future<String?> _extractVisitorData(YoutubeApiClient client) async {
+    if (_visitorData != null) return _visitorData;
+    try {
+      final userAgent =
+          client.payload['context']?['client']?['userAgent']?.toString();
+      final response = await http
+          .get(
+            Uri.parse('https://www.youtube.com/sw.js_data'),
+            headers: {
+              if (userAgent != null) 'User-Agent': userAgent,
+              'Content-Type': 'application/json',
+            },
+          )
+          .timeout(const Duration(seconds: 10));
+      var body = response.body;
+      if (body.startsWith(")]}'")) body = body.substring(4);
+      final data = jsonDecode(body) as List<dynamic>;
+      final value = data[0][2][0][0][13]?.toString();
+      return _visitorData = value;
+    } catch (error) {
+      logger.log('visitorData extraction failed: $error');
+      return null;
+    }
   }
 
   /// Resolves a muxed stream through NewPipeExtractor (Android only).
@@ -934,7 +1101,11 @@ class VideoDownloadService {
       logger.log('Video stream via NewPipeExtractor for $videoId: '
           '${selected.qualityLabel} ${selected.container}'
           '${selected.isHls ? ' HLS' : ''}');
-      return ResolvedVideoStream(option: selected, headers: _newPipeHeaders);
+      return ResolvedVideoStream(
+        option: selected,
+        headers: _newPipeHeaders,
+        sourceLabel: streamSourceLabel('NewPipe', selected),
+      );
     } catch (error) {
       logger.log('NewPipeExtractor failed for $videoId: $error');
       return null;
