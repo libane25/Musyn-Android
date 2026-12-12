@@ -45,7 +45,7 @@ jobs:
       - name: Package IPA
         working-directory: port/Musyn-main
         run: |
-          VERSION=$(grep -E '^version:' ../../../overlay/pubspec.yaml | sed -E 's/version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+          VERSION=$(grep -E '^version:' ../../overlay/pubspec.yaml | sed -E 's/version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           rm -rf Payload
           mkdir Payload
