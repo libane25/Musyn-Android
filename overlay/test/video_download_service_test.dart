@@ -427,5 +427,35 @@ void main() {
       final defaultNames = videoPlaybackClients().map(nameOf).toList();
       expect(defaultNames.first, 'ANDROID');
     });
+
+    test('source labels identify candidate client and stream type', () {
+      expect(
+        streamSourceLabel('IOS', option(height: 0, container: 'm3u8', isHls: true)),
+        'IOS HLS 0p',
+      );
+      expect(streamSourceLabel('ANDROID', option(height: 360)), 'ANDROID MP4 360p');
+      expect(
+        streamSourceLabel(
+          'VISIONOS',
+          VideoStreamOption(
+            url: Uri.parse('https://example.com/playlist/index.m3u8'),
+            width: 0,
+            height: 0,
+            container: 'm3u8',
+            qualityLabel: 'HLS',
+            sizeBytes: 0,
+            bitrateKbps: 0,
+            isHls: true,
+          ),
+        ),
+        'VISIONOS HLS',
+      );
+    });
+
+    test('isHlsOption detects HLS by flag, container and URL', () {
+      expect(isHlsOption(option(height: 720, container: 'm3u8')), isTrue);
+      expect(isHlsOption(option(height: 720, isHls: true)), isTrue);
+      expect(isHlsOption(option(height: 360)), isFalse);
+    });
   });
 }
