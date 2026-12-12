@@ -222,7 +222,23 @@ String normalizeVideoContainer(String? formatSuffix, String? formatName) {
 VideoStreamOption? selectBestVideoStream(
   List<VideoStreamOption> options, {
   required bool forDownload,
+  bool preferHls = false,
 }) {
+  // iOS playback prefers HLS: AVPlayer plays it natively, while direct
+  // muxed googlevideo URLs are bound to the requesting client's
+  // identity and get rejected when AVPlayer fetches them. Downloads
+  // never use HLS regardless.
+  if (preferHls && !forDownload) {
+    final hls = options.where((o) => o.isHls).toList();
+    if (hls.isNotEmpty) {
+      hls.sort((a, b) {
+        final byHeight = b.height.compareTo(a.height);
+        if (byHeight != 0) return byHeight;
+        return b.bitrateKbps.compareTo(a.bitrateKbps);
+      });
+      return hls.first;
+    }
+  }
   final direct = options.where((o) => !o.isHls).toList();
   var candidates = direct.isNotEmpty
       ? direct
@@ -248,15 +264,28 @@ VideoStreamOption? selectBestVideoStream(
 /// validates every URL before returning it, skipping dead ones). VISIONOS
 /// and IOS return no muxed formats, only adaptive streams plus an HLS
 /// manifest. The music playback chain is appended as a last resort.
-List<YoutubeApiClient> videoPlaybackClients() {
-  final clients = <YoutubeApiClient>[
-    YoutubeApiClient.android,
-    YoutubeApiClient.androidVr,
-    YoutubeApiClient.visionOs,
-    YoutubeApiClient.ios,
-    YoutubeApiClient.safari,
-    ...youtubeStreamClients(),
-  ];
+List<YoutubeApiClient> videoPlaybackClients({bool ios = false}) {
+  // On iOS the Apple clients go first: they return an HLS manifest
+  // AVPlayer can play, whereas the ANDROID client's muxed MP4 URL is
+  // bound to that client's identity and fails in AVPlayer even when a
+  // validation probe with the bound headers succeeds.
+  final clients = ios
+      ? <YoutubeApiClient>[
+          YoutubeApiClient.visionOs,
+          YoutubeApiClient.ios,
+          YoutubeApiClient.android,
+          YoutubeApiClient.androidVr,
+          YoutubeApiClient.safari,
+          ...youtubeStreamClients(),
+        ]
+      : <YoutubeApiClient>[
+          YoutubeApiClient.android,
+          YoutubeApiClient.androidVr,
+          YoutubeApiClient.visionOs,
+          YoutubeApiClient.ios,
+          YoutubeApiClient.safari,
+          ...youtubeStreamClients(),
+        ];
   final seen = <String>{};
   return [
     for (final client in clients)
@@ -266,6 +295,20 @@ List<YoutubeApiClient> videoPlaybackClients() {
       ))
         client,
   ];
+}
+
+/// Extracts the HLS master manifest URL from an InnerTube player
+/// response, or null when the video is not playable or the client
+/// returned no HLS manifest. Pure, for unit tests.
+Uri? extractHlsManifestUrl(Map<String, dynamic> playerResponse) {
+  final playability = playerResponse['playabilityStatus'];
+  if (playability is Map && playability['status'] != 'OK') return null;
+  final streamingData = playerResponse['streamingData'];
+  if (streamingData is! Map) return null;
+  final raw = streamingData['hlsManifestUrl']?.toString();
+  if (raw == null || raw.isEmpty) return null;
+  final url = Uri.tryParse(raw);
+  return (url != null && url.hasScheme) ? url : null;
 }
 
 /// Filesystem-safe file name for a downloaded video. The video id is always
@@ -661,8 +704,15 @@ class VideoDownloadService {
       forDownload: forDownload,
     );
     if (viaNewPipe != null) return viaNewPipe;
+    final isIos = !kIsWeb && Platform.isIOS;
+    if (isIos && !forDownload) {
+      // AVPlayer + HLS master manifest from an Apple client is the
+      // reliable iOS path; the generic chain below stays as fallback.
+      final viaHls = await _resolveIosHls(videoId);
+      if (viaHls != null) return viaHls;
+    }
     Object? lastError;
-    final clients = videoPlaybackClients();
+    final clients = videoPlaybackClients(ios: isIos);
     for (final client in clients) {
       final clientName =
           client.payload['context']?['client']?['clientName']?.toString() ??
@@ -674,6 +724,7 @@ class VideoDownloadService {
         final selected = selectBestVideoStream(
           _optionsFromManifest(manifest),
           forDownload: forDownload,
+          preferHls: isIos && !forDownload,
         );
         if (selected == null) {
           lastError = StateError(
@@ -724,6 +775,92 @@ class VideoDownloadService {
         'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
         '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
   };
+
+  /// iOS playback resolution: asks the Apple InnerTube clients
+  /// (VISIONOS, then IOS) directly for their HLS master manifest and
+  /// hands that URL to AVPlayer, which handles adaptive quality and
+  /// the separate audio rendition itself. The manifest and its
+  /// segments are served without client-bound headers, so no
+  /// httpHeaders are passed to the player. Returns null on any
+  /// failure so [resolveStream] can fall back to the generic chain.
+  Future<ResolvedVideoStream?> _resolveIosHls(String videoId) async {
+    for (final client in [YoutubeApiClient.visionOs, YoutubeApiClient.ios]) {
+      final clientName =
+          client.payload['context']?['client']?['clientName']?.toString() ??
+          'unknown';
+      try {
+        final clientContext = client.payload['context']?['client'];
+        final response = await http
+            .post(
+              Uri.parse(client.apiUrl),
+              headers: {
+                ...headersForClient(client),
+                'Content-Type': 'application/json',
+                'Origin': 'https://www.youtube.com',
+                if (clientContext is Map &&
+                    clientContext['clientName'] != null)
+                  'X-Youtube-Client-Name':
+                      clientContext['clientName'].toString(),
+                if (clientContext is Map &&
+                    clientContext['clientVersion'] != null)
+                  'X-Youtube-Client-Version':
+                      clientContext['clientVersion'].toString(),
+              },
+              body: jsonEncode({
+                ...client.payload,
+                'videoId': videoId,
+                'contentCheckOk': true,
+                'racyCheckOk': true,
+              }),
+            )
+            .timeout(const Duration(seconds: 15));
+        if (response.statusCode != 200) {
+          logger.log('iOS HLS via $clientName for $videoId: '
+              'player HTTP ${response.statusCode}');
+          continue;
+        }
+        final decoded = jsonDecode(response.body);
+        final manifestUrl = decoded is Map<String, dynamic>
+            ? extractHlsManifestUrl(decoded)
+            : null;
+        if (manifestUrl == null) {
+          logger.log('iOS HLS via $clientName for $videoId: '
+              'no HLS manifest in player response');
+          continue;
+        }
+        final option = VideoStreamOption(
+          url: manifestUrl,
+          width: 0,
+          height: 0,
+          container: 'm3u8',
+          qualityLabel: 'HLS',
+          sizeBytes: 0,
+          bitrateKbps: 0,
+          isHls: true,
+        );
+        // Validate the manifest fetch only; segment URLs inside it are
+        // not probed (AVPlayer fetches them with its own identity).
+        final status = await _validateStreamUrl(
+          option,
+          headersForClient(client),
+        );
+        if (status != null) {
+          logger.log('iOS HLS via $clientName for $videoId '
+              'failed validation: HTTP $status');
+          continue;
+        }
+        logger.log('Video stream via $clientName HLS master for $videoId');
+        return ResolvedVideoStream(
+          option: option,
+          headers: const {},
+          client: client,
+        );
+      } catch (error) {
+        logger.log('iOS HLS via $clientName failed for $videoId: $error');
+      }
+    }
+    return null;
+  }
 
   /// Resolves a muxed stream through NewPipeExtractor (Android only).
   /// Returns null on any failure so [resolveStream] can fall back to the
@@ -1045,8 +1182,16 @@ class VideoDownloadService {
   Future<List<VideoDownloadOption>> _innerTubeDownloadOptions(
     String videoId,
   ) async {
+    final isIos = !kIsWeb && Platform.isIOS;
     Object? lastError;
-    for (final client in videoPlaybackClients()) {
+    // On iOS no single client offers everything downloadable: the
+    // Apple clients have direct M4A audio but no muxed video, the
+    // ANDROID client has muxed video. Accumulate across clients
+    // (deduped) until both kinds are covered. Elsewhere the first
+    // client with options wins, as before.
+    final accumulated = <VideoDownloadOption>[];
+    final seen = <String>{};
+    for (final client in videoPlaybackClients(ios: isIos)) {
       try {
         final manifest = await ytClient.videos.streams
             .getManifest(videoId, ytClients: [client])
@@ -1074,6 +1219,7 @@ class VideoDownloadService {
             stream.container.name,
             null,
           );
+          if (isIos && container != 'm4a') continue;
           options.add(
             VideoDownloadOption(
               kind: DownloadedVideo.kindAudio,
@@ -1099,11 +1245,28 @@ class VideoDownloadService {
             ),
           );
         }
-        if (options.isNotEmpty) return options;
+        if (!isIos) {
+          if (options.isNotEmpty) return options;
+          continue;
+        }
+        for (final option in options) {
+          final o = option.resolved.option;
+          final key = option.isAudio
+              ? 'audio/${o.container}/${o.bitrateKbps.round()}'
+              : 'video/${o.container}/${o.height}';
+          if (seen.add(key)) accumulated.add(option);
+        }
+        final hasVideo = accumulated.any((o) => !o.isAudio);
+        final hasAudio = accumulated.any((o) => o.isAudio);
+        if (hasVideo && hasAudio) return accumulated;
       } catch (error) {
         lastError = error;
+        logger.log('Download options via '
+            '${client.payload['context']?['client']?['clientName']} '
+            'failed for $videoId: $error');
       }
     }
+    if (accumulated.isNotEmpty) return accumulated;
     throw lastError ?? StateError('No downloadable stream available');
   }
 
