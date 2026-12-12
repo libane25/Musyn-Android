@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:musyn/constants/clients.dart';
 import 'package:musyn/services/download_transfer.dart';
 import 'package:musyn/services/logger_service.dart';
@@ -118,15 +119,21 @@ VideoStreamOption? selectBestVideoStream(
   return candidates.first;
 }
 
-/// InnerTube clients tried, in order, when resolving a stream for video
-/// playback. These are video-oriented clients that return direct muxed
-/// streams; the music playback chain is appended as a fallback. Downloads
-/// keep using the music chain unchanged.
+/// InnerTube clients tried, in order, when resolving a muxed video stream
+/// for playback or download. The ANDROID client goes first: it returns a
+/// muxed stream whose URL the CDN actually serves. ANDROID_VR also returns
+/// a muxed stream, but its URL is PO-token enforced and answers HTTP 403,
+/// so it is only a fallback (and [VideoDownloadService.resolveStream]
+/// validates every URL before returning it, skipping dead ones). VISIONOS
+/// and IOS return no muxed formats, only adaptive streams plus an HLS
+/// manifest. The music playback chain is appended as a last resort.
 List<YoutubeApiClient> videoPlaybackClients() {
   final clients = <YoutubeApiClient>[
+    YoutubeApiClient.android,
     YoutubeApiClient.androidVr,
-    YoutubeApiClient.ios,
     YoutubeApiClient.visionOs,
+    YoutubeApiClient.ios,
+    YoutubeApiClient.safari,
     ...youtubeStreamClients(),
   ];
   final seen = <String>{};
@@ -396,40 +403,97 @@ class VideoDownloadService {
     ];
   }
 
-  /// Resolves the best muxed stream for playback or download. Playback
-  /// tries video-oriented clients first (see [videoPlaybackClients]);
-  /// downloads keep the music playback client chain.
+  /// Resolves the best muxed stream for playback or download. Muxed
+  /// streams are the requirement, so video-oriented clients go first (see
+  /// [videoPlaybackClients]). Every selected URL is validated with a small
+  /// range request before it is returned: some clients (notably
+  /// ANDROID_VR) hand out muxed URLs the CDN then rejects with HTTP 403,
+  /// and returning one of those just makes the player fail or the
+  /// download stall. A client whose manifest, selection or validation
+  /// fails is skipped in favour of the next one; if every client fails,
+  /// the last error is thrown so the UI can show its error/retry state.
   Future<ResolvedVideoStream> resolveStream(
     String videoId, {
     required bool forDownload,
   }) async {
     Object? lastError;
-    final clients = forDownload
-        ? youtubeStreamClients()
-        : videoPlaybackClients();
+    final clients = videoPlaybackClients();
     for (final client in clients) {
+      final clientName =
+          client.payload['context']?['client']?['clientName']?.toString() ??
+          'unknown';
       try {
         final manifest = await ytClient.videos.streams
             .getManifest(videoId, ytClients: [client])
-            .timeout(const Duration(seconds: 30));
+            .timeout(Duration(seconds: forDownload ? 12 : 30));
         final selected = selectBestVideoStream(
           _optionsFromManifest(manifest),
           forDownload: forDownload,
         );
-        if (selected != null) {
-          return ResolvedVideoStream(
-            option: selected,
-            headers: headersForClient(client),
-            client: client,
+        if (selected == null) {
+          lastError = StateError(
+            'No muxed video stream available from $clientName',
           );
+          logger.log('Video manifest via $clientName for $videoId: '
+              'no muxed stream');
+          continue;
         }
-        lastError = StateError('No muxed video stream available');
+        final headers = headersForClient(client);
+        final status = await _validateStreamUrl(selected, headers);
+        if (status != null) {
+          lastError = StateError(
+            'Video stream from $clientName rejected (HTTP $status)',
+          );
+          logger.log('Video stream via $clientName for $videoId '
+              'failed validation: HTTP $status');
+          continue;
+        }
+        logger.log('Video stream via $clientName for $videoId: '
+            '${selected.qualityLabel} ${selected.container}'
+            '${selected.isHls ? ' HLS' : ''}');
+        return ResolvedVideoStream(
+          option: selected,
+          headers: headers,
+          client: client,
+        );
       } catch (error) {
         lastError = error;
-        logger.log('Video manifest failed for $videoId: $error');
+        logger.log('Video manifest via $clientName failed for $videoId: '
+            '$error');
       }
     }
     throw lastError ?? StateError('No video stream available');
+  }
+
+  /// Probes [option]'s URL with the headers it is bound to. Returns null
+  /// when the CDN serves it (HTTP 200/206 for a direct stream, 200 for an
+  /// HLS manifest), otherwise the HTTP status code. Throws on network
+  /// errors/timeouts, which the caller treats like a failed validation.
+  /// The body is never collected: the response stream is cancelled as
+  /// soon as the status is known.
+  static Future<int?> _validateStreamUrl(
+    VideoStreamOption option,
+    Map<String, String> headers,
+  ) async {
+    final client = http.Client();
+    try {
+      final request = http.Request('GET', option.url)
+        ..headers.addAll(headers);
+      if (!option.isHls) {
+        request.headers['Range'] = 'bytes=0-1023';
+      }
+      final response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 8));
+      final status = response.statusCode;
+      await response.stream.listen((_) {}).cancel();
+      final ok = option.isHls
+          ? status == 200
+          : (status == 200 || status == 206);
+      return ok ? null : status;
+    } finally {
+      client.close();
+    }
   }
 
   /// Downloads [video] for offline playback. Safe to call twice: an
