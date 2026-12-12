@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:newpipeextractor_dart/newpipeextractor_dart.dart';
 import 'package:musyn/constants/clients.dart';
+import 'package:musyn/services/common_services.dart';
+import 'package:musyn/services/io_service.dart';
 import 'package:musyn/services/download_transfer.dart';
 import 'package:musyn/services/logger_service.dart';
 import 'package:musyn/services/youtube_client.dart';
@@ -378,6 +380,27 @@ class DownloadedVideo {
   };
 }
 
+/// Song map for registering a video's audio download as an offline
+/// song (Downloaded Songs), matching the keys music downloads store.
+/// Pure, for unit tests.
+Map<String, dynamic> songMapForDownloadedAudio(MusynVideo video) => {
+  'ytid': video.id,
+  'title': video.title,
+  'artist': video.author,
+  'videoAuthor': video.author,
+  'highResImage': video.thumbnailUrl,
+  'image': video.thumbnailUrl,
+  'duration': video.durationSeconds,
+  'isLive': video.isLive,
+  'source': 'youtube',
+};
+
+/// Audio entries left in the video registry by 0.5.0, which saved
+/// audio downloads as videos. They are migrated into Downloaded Songs
+/// on load. Pure, for unit tests.
+List<DownloadedVideo> legacyAudioDownloads(List<DownloadedVideo> entries) =>
+    entries.where((v) => v.isAudio).toList();
+
 String encodeDownloadedVideos(List<DownloadedVideo> videos) =>
     jsonEncode(videos.map((v) => v.toJson()).toList());
 
@@ -447,9 +470,20 @@ class VideoDownloadService {
   Future<File> fileFor(DownloadedVideo video) async =>
       File('${(await videosDirectory()).path}/${video.fileName}');
 
-  bool isDownloaded(String videoId, {String? kind}) => downloaded.value.any(
-    (v) => v.id == videoId && (kind == null || v.kind == kind),
-  );
+  /// Whether [videoId] is saved offline. Audio downloads are songs
+  /// (Downloaded Songs), not videos, so the audio kind checks the
+  /// offline song registry; the video kind checks this registry.
+  bool isDownloaded(String videoId, {String? kind}) {
+    if (kind == DownloadedVideo.kindAudio) {
+      return isSongAlreadyOffline(videoId) &&
+          hasPlayableOfflineFile(videoId);
+    }
+    final videoSaved = downloaded.value.any(
+      (v) => v.id == videoId && !v.isAudio,
+    );
+    if (kind == DownloadedVideo.kindVideo) return videoSaved;
+    return videoSaved || isDownloaded(videoId, kind: DownloadedVideo.kindAudio);
+  }
 
   /// The offline download for [videoId]. With no [kind], the video
   /// download is preferred over an audio-only one.
@@ -484,7 +518,21 @@ class VideoDownloadService {
         }
         present.sort((a, b) => b.downloadedAtMs.compareTo(a.downloadedAtMs));
         downloaded.value = present;
-        if (present.length != entries.length) await _saveRegistry();
+        // 0.5.0 saved audio downloads in this registry as "videos".
+        // Move them into Downloaded Songs where they belong; entries
+        // that cannot be migrated stay put rather than losing the file.
+        var migrated = false;
+        for (final entry in legacyAudioDownloads(present)) {
+          if (await _migrateAudioEntryToSongs(entry)) {
+            downloaded.value = downloaded.value
+                .where((v) => !(v.id == entry.id && v.isAudio))
+                .toList();
+            migrated = true;
+          }
+        }
+        if (migrated || present.length != entries.length) {
+          await _saveRegistry();
+        }
       } catch (error, stackTrace) {
         logger.log(
           'Could not load downloaded videos registry',
@@ -493,6 +541,52 @@ class VideoDownloadService {
         );
       }
     }();
+  }
+
+  /// Moves one legacy audio download (0.5.0 video-registry entry) into
+  /// the offline song system: file copied to the tracks directory and
+  /// registered as a song, then the video-registry copy is deleted.
+  /// Returns false (keeping the entry and file untouched) on failure.
+  Future<bool> _migrateAudioEntryToSongs(DownloadedVideo entry) async {
+    if (applicationDirPath.isEmpty) return false;
+    try {
+      final source = await fileFor(entry);
+      if (!await source.exists()) return false;
+      final destination = File(FilePaths.getAudioPath(entry.id));
+      final alreadySong =
+          isSongAlreadyOffline(entry.id) &&
+          hasPlayableOfflineFile(entry.id);
+      var copied = false;
+      if (!alreadySong) {
+        await destination.parent.create(recursive: true);
+        await source.copy(destination.path);
+        copied = true;
+        final registered = await registerDownloadedAudioAsSong(
+          song: songMapForDownloadedAudio(entry.asVideo),
+          audioCodec: 'm4a',
+        );
+        if (!registered) {
+          if (copied && await destination.exists()) {
+            await destination.delete();
+          }
+          logger.log(
+            'Could not migrate audio download ${entry.id} to songs; '
+            'keeping it in the video registry',
+          );
+          return false;
+        }
+      }
+      if (await source.exists()) await source.delete();
+      logger.log('Migrated audio download ${entry.id} to Downloaded Songs');
+      return true;
+    } catch (error, stackTrace) {
+      logger.log(
+        'Audio download migration failed for ${entry.id}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return false;
+    }
   }
 
   Future<void> _saveRegistry() async {
@@ -1025,6 +1119,11 @@ class VideoDownloadService {
   }) async {
     await load();
     final kind = option?.kind ?? DownloadedVideo.kindVideo;
+    if (kind == DownloadedVideo.kindAudio &&
+        isDownloaded(video.id, kind: kind)) {
+      // Already in Downloaded Songs; never create a duplicate.
+      return _songDownloadEntry(video);
+    }
     final existing = downloadedVideo(video.id, kind: kind);
     if (existing != null && await (await fileFor(existing)).exists()) {
       return existing;
@@ -1085,19 +1184,51 @@ class VideoDownloadService {
     }
   }
 
+  /// Entry describing an audio download that lives in Downloaded
+  /// Songs (not this registry), for callers expecting a result.
+  DownloadedVideo _songDownloadEntry(MusynVideo video) {
+    final file = File(FilePaths.getAudioPath(video.id));
+    return DownloadedVideo(
+      id: video.id,
+      title: video.title,
+      author: video.author,
+      thumbnailUrl: video.thumbnailUrl,
+      fileName: file.path.split('/').last,
+      sizeBytes: file.existsSync() ? file.lengthSync() : 0,
+      downloadedAtMs: DateTime.now().millisecondsSinceEpoch,
+      durationSeconds: video.durationSeconds,
+      qualityLabel: 'Audio · M4A',
+      kind: DownloadedVideo.kindAudio,
+    );
+  }
+
   Future<DownloadedVideo> _downloadOption(
     MusynVideo video,
     VideoDownloadOption choice,
     DownloadCancellation cancellation,
   ) async {
     final option = choice.resolved.option;
-    final dir = await videosDirectory();
-    final fileName = sanitizeVideoFileName(
-      choice.isAudio ? '${video.title} (audio)' : video.title,
-      video.id,
-      option.container,
-    );
-    final destination = File('${dir.path}/$fileName');
+    // Audio downloads are songs: same tracks directory and registry
+    // as music downloads, so they land in Downloaded Songs. Video
+    // downloads stay in the videos directory/registry.
+    final File destination;
+    final String fileName;
+    if (choice.isAudio) {
+      if (applicationDirPath.isEmpty) {
+        throw StateError('Song download directory unavailable');
+      }
+      destination = File(FilePaths.getAudioPath(video.id));
+      fileName = destination.path.split('/').last;
+      await destination.parent.create(recursive: true);
+    } else {
+      final dir = await videosDirectory();
+      fileName = sanitizeVideoFileName(
+        video.title,
+        video.id,
+        option.container,
+      );
+      destination = File('${dir.path}/$fileName');
+    }
     int? knownTotal = option.sizeBytes > 0 ? option.sizeBytes : null;
     await writeDownloadAtomically(
       destination: destination,
@@ -1109,13 +1240,29 @@ class VideoDownloadService {
       cancellation: cancellation,
       expectedBytes: option.sizeBytes > 0 ? option.sizeBytes : null,
       totalBytes: () => knownTotal,
-      minimumBytes: choice.isAudio ? 16384 : 65536,
+      minimumBytes: choice.isAudio ? minimumOfflineAudioBytes : 65536,
       idleTimeout: const Duration(seconds: 60),
       onProgress: (received, total) => _setState(
         video.id,
         VideoDownloadState(receivedBytes: received, totalBytes: total),
       ),
     );
+    if (choice.isAudio) {
+      final registered = await registerDownloadedAudioAsSong(
+        song: songMapForDownloadedAudio(video),
+        audioBitrateKbps: option.bitrateKbps > 0
+            ? option.bitrateKbps.round()
+            : null,
+        audioCodec: option.container,
+      );
+      if (!registered) {
+        // Do not leave an unregistered file claiming to be a
+        // downloaded song.
+        if (await destination.exists()) await destination.delete();
+        throw StateError('Could not save audio to Downloaded Songs');
+      }
+      return _songDownloadEntry(video);
+    }
     final entry = DownloadedVideo(
       id: video.id,
       title: video.title,
