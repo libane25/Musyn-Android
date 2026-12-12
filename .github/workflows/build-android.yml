@@ -57,6 +57,7 @@ jobs:
       - name: Build APK
         working-directory: port/Musyn-main
         run: |
+          rm -f android/build.gradle android/settings.gradle android/app/build.gradle
           flutter build apk --release --target-platform android-arm64 || true
           find . -name '*.apk' -print
           APK="$(find . -name '*.apk' | head -n 1)"
