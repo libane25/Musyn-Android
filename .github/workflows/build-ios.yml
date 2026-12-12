@@ -1,0 +1,72 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'overlay/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack app source
+        run: |
+          mkdir -p port
+          unzip -q Musyn-Android-port.zip -d port
+          ls port
+
+      - name: Apply overlay
+        run: |
+          if [ -d overlay ]; then
+            cp -R overlay/. port/Musyn-main/
+          fi
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build unsigned iOS app
+        working-directory: port/Musyn-main
+        run: |
+          flutter --version
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Package IPA
+        working-directory: port/Musyn-main
+        run: |
+          VERSION=$(grep -E '^version:' ../../../overlay/pubspec.yaml | sed -E 's/version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          rm -rf Payload
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry "Musyn-$VERSION-ios.ipa" Payload
+          ls -lh "Musyn-$VERSION-ios.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Musyn-iOS-IPA
+          path: port/Musyn-main/Musyn-*-ios.ipa
+
+      - name: Publish IPA to GitHub Release
+        working-directory: port/Musyn-main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "Musyn-$VERSION-ios.ipa" \
+            --title "Musyn $VERSION" \
+            --notes "Musyn $VERSION" \
+            --repo "$GITHUB_REPOSITORY" || \
+          gh release upload "v$VERSION" "Musyn-$VERSION-ios.ipa" \
+            --clobber --repo "$GITHUB_REPOSITORY"
