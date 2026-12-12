@@ -1,0 +1,557 @@
+import 'dart:async';
+
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
+import 'package:musyn/services/audio/audio_runtime.dart';
+import 'package:musyn/services/download_transfer.dart';
+import 'package:musyn/services/logger_service.dart';
+import 'package:musyn/services/video_download_service.dart';
+import 'package:musyn/theme/app_themes.dart';
+import 'package:musyn/utilities/flutter_toast.dart';
+import 'package:video_player/video_player.dart';
+
+/// Plays one YouTube video, streamed or from the offline download when one
+/// exists. Music playback is paused as soon as the video starts so the two
+/// never play over each other.
+class VideoPlayerPage extends StatefulWidget {
+  const VideoPlayerPage({super.key, required this.video, this.downloaded});
+
+  final MusynVideo video;
+
+  /// Set when opened from Downloaded videos; playback then uses the file.
+  final DownloadedVideo? downloaded;
+
+  @override
+  State<VideoPlayerPage> createState() => _VideoPlayerPageState();
+}
+
+class _VideoPlayerPageState extends State<VideoPlayerPage> {
+  final _service = VideoDownloadService.instance;
+
+  VideoPlayerController? _controller;
+  String? _qualityLabel;
+  bool _offline = false;
+  bool _loading = true;
+  String? _error;
+  bool _fullscreen = false;
+  bool _controlsVisible = true;
+  double? _dragSeconds;
+  Timer? _hideControlsTimer;
+  int _loadToken = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _loadToken++;
+    _hideControlsTimer?.cancel();
+    _controller?.removeListener(_onControllerChanged);
+    unawaited(_controller?.dispose() ?? Future<void>.value());
+    if (_fullscreen) unawaited(_restoreSystemUi());
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final token = ++_loadToken;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      await _service.load();
+      final downloaded =
+          widget.downloaded ?? _service.downloadedVideo(widget.video.id);
+      VideoPlayerController controller;
+      if (downloaded != null) {
+        final file = await _service.fileFor(downloaded);
+        if (await file.exists()) {
+          controller = VideoPlayerController.file(file);
+          _offline = true;
+          _qualityLabel = downloaded.qualityLabel.isEmpty
+              ? null
+              : downloaded.qualityLabel;
+        } else {
+          controller = await _streamingController();
+        }
+      } else {
+        controller = await _streamingController();
+      }
+      await controller.initialize();
+      if (!mounted || token != _loadToken) {
+        await controller.dispose();
+        return;
+      }
+      final previous = _controller;
+      previous?.removeListener(_onControllerChanged);
+      if (previous != null) unawaited(previous.dispose());
+      _controller = controller..addListener(_onControllerChanged);
+      // Never let music and video audio overlap.
+      if (isAudioHandlerInitialized) unawaited(audioHandler.pause());
+      await controller.play();
+      if (mounted && token == _loadToken) {
+        setState(() => _loading = false);
+        _scheduleHideControls();
+      }
+    } catch (error, stackTrace) {
+      logger.log(
+        'Video playback failed for ${widget.video.id}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (mounted && token == _loadToken) {
+        setState(() {
+          _loading = false;
+          _error =
+              'Could not load this video. Check your connection and '
+              'try again.';
+        });
+      }
+    }
+  }
+
+  Future<VideoPlayerController> _streamingController() async {
+    final resolved = await _service.resolveStream(
+      widget.video.id,
+      forDownload: false,
+    );
+    _offline = false;
+    _qualityLabel = resolved.option.qualityLabel;
+    return VideoPlayerController.networkUrl(
+      resolved.option.url,
+      httpHeaders: resolved.headers,
+    );
+  }
+
+  void _onControllerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _scheduleHideControls() {
+    _hideControlsTimer?.cancel();
+    _hideControlsTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted && (_controller?.value.isPlaying ?? false)) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  void _toggleControls() {
+    setState(() => _controlsVisible = !_controlsVisible);
+    if (_controlsVisible) _scheduleHideControls();
+  }
+
+  Future<void> _togglePlayPause() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (controller.value.isPlaying) {
+      await controller.pause();
+      _hideControlsTimer?.cancel();
+      if (mounted) setState(() => _controlsVisible = true);
+    } else {
+      if (controller.value.position >= controller.value.duration &&
+          controller.value.duration > Duration.zero) {
+        await controller.seekTo(Duration.zero);
+      }
+      if (isAudioHandlerInitialized) unawaited(audioHandler.pause());
+      await controller.play();
+      _scheduleHideControls();
+    }
+  }
+
+  Future<void> _setFullscreen(bool fullscreen) async {
+    setState(() {
+      _fullscreen = fullscreen;
+      _controlsVisible = true;
+    });
+    if (fullscreen) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      await _restoreSystemUi();
+    }
+    _scheduleHideControls();
+  }
+
+  Future<void> _restoreSystemUi() async {
+    await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
+
+  Future<void> _download() async {
+    try {
+      await _service.download(widget.video);
+      if (mounted) {
+        showToast(
+          context,
+          'Video saved for offline',
+          icon: CupertinoIcons.arrow_down_circle_fill,
+        );
+      }
+    } on DownloadCancelled {
+      if (mounted) showToast(context, 'Download cancelled');
+    } catch (error, stackTrace) {
+      logger.log(
+        'Video download failed for ${widget.video.id}',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (mounted) {
+        showToast(
+          context,
+          'Video download failed',
+          icon: CupertinoIcons.exclamationmark_circle,
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = isAppDarkMode(context);
+    return PopScope(
+      canPop: !_fullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _fullscreen) unawaited(_setFullscreen(false));
+      },
+      child: CupertinoPageScaffold(
+        backgroundColor: _fullscreen
+            ? CupertinoColors.black
+            : musynCanvas(isDark),
+        navigationBar: _fullscreen
+            ? null
+            : CupertinoNavigationBar(
+                middle: const Text('Video'),
+                trailing: _downloadButton(),
+              ),
+        child: SafeArea(
+          top: !_fullscreen,
+          bottom: !_fullscreen,
+          left: !_fullscreen,
+          right: !_fullscreen,
+          child: _fullscreen
+              ? _videoArea()
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _videoArea(),
+                    Expanded(child: _details(isDark)),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _details(bool isDark) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            widget.video.title,
+            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            [
+              if (widget.video.author.isNotEmpty) widget.video.author,
+              if (_qualityLabel != null && _qualityLabel!.isNotEmpty)
+                _qualityLabel!,
+              if (_offline) 'Downloaded' else 'Streaming',
+            ].join(' · '),
+            style: TextStyle(
+              fontSize: 14,
+              color: CupertinoColors.secondaryLabel.resolveFrom(context),
+            ),
+          ),
+          const SizedBox(height: 16),
+          _downloadRow(),
+        ],
+      ),
+    );
+  }
+
+  Widget _downloadButton() {
+    return ValueListenableBuilder<Map<String, VideoDownloadState>>(
+      valueListenable: _service.activeDownloads,
+      builder: (context, active, _) {
+        return ValueListenableBuilder<List<DownloadedVideo>>(
+          valueListenable: _service.downloaded,
+          builder: (context, downloaded, _) {
+            final isSaved = downloaded.any((v) => v.id == widget.video.id);
+            final state = active[widget.video.id];
+            return CupertinoButton(
+              padding: EdgeInsets.zero,
+              onPressed: state != null
+                  ? () => _service.cancelDownload(widget.video.id)
+                  : isSaved
+                  ? null
+                  : () => unawaited(_download()),
+              child: Icon(
+                state != null
+                    ? CupertinoIcons.xmark_circle
+                    : isSaved
+                    ? CupertinoIcons.checkmark_circle_fill
+                    : CupertinoIcons.arrow_down_circle,
+                semanticLabel: state != null
+                    ? 'Cancel download'
+                    : isSaved
+                    ? 'Downloaded'
+                    : 'Download video',
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _downloadRow() {
+    return ValueListenableBuilder<Map<String, VideoDownloadState>>(
+      valueListenable: _service.activeDownloads,
+      builder: (context, active, _) {
+        return ValueListenableBuilder<List<DownloadedVideo>>(
+          valueListenable: _service.downloaded,
+          builder: (context, downloaded, _) {
+            final saved = downloaded
+                .where((v) => v.id == widget.video.id)
+                .firstOrNull;
+            final state = active[widget.video.id];
+            if (state != null) {
+              final progress = state.progress;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    state.cancelling
+                        ? 'Cancelling…'
+                        : progress == null
+                        ? 'Downloading… ${formatVideoBytes(state.receivedBytes)}'
+                        : 'Downloading… ${(progress * 100).floor()}% '
+                              '(${formatVideoBytes(state.receivedBytes)} of '
+                              '${formatVideoBytes(state.totalBytes ?? 0)})',
+                    style: const TextStyle(fontSize: 14),
+                  ),
+                  const SizedBox(height: 8),
+                  if (progress != null)
+                    SizedBox(
+                      height: 3,
+                      child: FractionallySizedBox(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: progress,
+                        child: ColoredBox(
+                          color: CupertinoTheme.of(context).primaryColor,
+                        ),
+                      ),
+                    ),
+                  CupertinoButton(
+                    padding: EdgeInsets.zero,
+                    onPressed: state.cancelling
+                        ? null
+                        : () => _service.cancelDownload(widget.video.id),
+                    child: const Text('Cancel download'),
+                  ),
+                ],
+              );
+            }
+            if (saved != null) {
+              return Row(
+                children: [
+                  const Icon(
+                    CupertinoIcons.checkmark_circle_fill,
+                    size: 20,
+                    color: CupertinoColors.activeGreen,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Saved offline · ${formatVideoBytes(saved.sizeBytes)}',
+                    style: const TextStyle(fontSize: 14),
+                  ),
+                ],
+              );
+            }
+            return CupertinoButton.filled(
+              onPressed: () => unawaited(_download()),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(CupertinoIcons.arrow_down_circle, size: 18),
+                  SizedBox(width: 8),
+                  Text('Download video'),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _videoArea() {
+    final controller = _controller;
+    final value = controller?.value;
+    final aspect =
+        (value != null && value.isInitialized && value.aspectRatio > 0)
+        ? value.aspectRatio
+        : 16 / 9;
+    final video = AspectRatio(
+      aspectRatio: aspect,
+      child: ColoredBox(
+        color: CupertinoColors.black,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (controller != null && value!.isInitialized)
+              VideoPlayer(controller)
+            else if (widget.video.thumbnailUrl.isNotEmpty)
+              Image.network(
+                widget.video.thumbnailUrl,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggleControls,
+              onDoubleTap: () => unawaited(_togglePlayPause()),
+              child: const SizedBox.expand(),
+            ),
+            if (_loading || (value?.isBuffering ?? false))
+              const Center(child: CupertinoActivityIndicator(radius: 16)),
+            if (_error != null) _errorOverlay(),
+            if (_controlsVisible && _error == null && value != null)
+              _controlsOverlay(value),
+          ],
+        ),
+      ),
+    );
+    if (_fullscreen) {
+      return Center(
+        child: AspectRatio(aspectRatio: aspect, child: video),
+      );
+    }
+    return video;
+  }
+
+  Widget _errorOverlay() {
+    return ColoredBox(
+      color: const Color(0xB3000000),
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                CupertinoIcons.exclamationmark_triangle,
+                color: CupertinoColors.white,
+                size: 32,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: CupertinoColors.white),
+              ),
+              const SizedBox(height: 12),
+              CupertinoButton.filled(
+                onPressed: () => unawaited(_load()),
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _controlsOverlay(VideoPlayerValue value) {
+    final durationSeconds = value.duration.inSeconds.toDouble();
+    final positionSeconds =
+        (_dragSeconds ?? value.position.inSeconds.toDouble()).clamp(
+          0.0,
+          durationSeconds <= 0 ? 0.0 : durationSeconds,
+        );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        const IgnorePointer(child: ColoredBox(color: Color(0x33000000))),
+        Center(
+          child: CupertinoButton(
+            onPressed: () => unawaited(_togglePlayPause()),
+            child: Icon(
+              value.isPlaying
+                  ? CupertinoIcons.pause_circle_fill
+                  : CupertinoIcons.play_circle_fill,
+              size: 64,
+              color: CupertinoColors.white,
+              semanticLabel: value.isPlaying ? 'Pause' : 'Play',
+            ),
+          ),
+        ),
+        Positioned(
+          left: 12,
+          right: 12,
+          bottom: 4,
+          child: Row(
+            children: [
+              Text(
+                formatVideoDuration(positionSeconds.round()),
+                style: const TextStyle(
+                  color: CupertinoColors.white,
+                  fontSize: 12,
+                ),
+              ),
+              Expanded(
+                child: CupertinoSlider(
+                  value: durationSeconds <= 0 ? 0 : positionSeconds,
+                  max: durationSeconds <= 0 ? 1 : durationSeconds,
+                  onChanged: durationSeconds <= 0
+                      ? null
+                      : (next) => setState(() => _dragSeconds = next),
+                  onChangeEnd: durationSeconds <= 0
+                      ? null
+                      : (next) {
+                          setState(() => _dragSeconds = null);
+                          unawaited(
+                            _controller?.seekTo(
+                                  Duration(seconds: next.round()),
+                                ) ??
+                                Future<void>.value(),
+                          );
+                          _scheduleHideControls();
+                        },
+                ),
+              ),
+              Text(
+                formatVideoDuration(value.duration.inSeconds),
+                style: const TextStyle(
+                  color: CupertinoColors.white,
+                  fontSize: 12,
+                ),
+              ),
+              CupertinoButton(
+                padding: const EdgeInsets.only(left: 4),
+                onPressed: () => unawaited(_setFullscreen(!_fullscreen)),
+                child: Icon(
+                  _fullscreen
+                      ? CupertinoIcons.fullscreen_exit
+                      : CupertinoIcons.fullscreen,
+                  color: CupertinoColors.white,
+                  semanticLabel: _fullscreen ? 'Exit fullscreen' : 'Fullscreen',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
