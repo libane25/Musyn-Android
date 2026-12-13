@@ -341,6 +341,105 @@ Uri? extractHlsManifestUrl(Map<String, dynamic> playerResponse) {
   return (url != null && url.hasScheme) ? url : null;
 }
 
+/// Summary of a player response's streamingData keys for diagnostics,
+/// e.g. `keys: serverAbrStreamingUrl,adaptiveFormats` — confirms
+/// SABR-only responses (no hlsManifestUrl, no direct formats) from a
+/// screenshot. Truncated. Pure, for unit tests.
+String streamingDataKeysSummary(Map<dynamic, dynamic> playerResponse) {
+  final streamingData = playerResponse['streamingData'];
+  if (streamingData is! Map) return 'keys: none';
+  final keys = streamingData.keys.map((k) => k.toString()).join(',');
+  final summary = 'keys: $keys';
+  return summary.length > 90 ? '${summary.substring(0, 90)}…' : summary;
+}
+
+/// Result of extracting stream URLs from a YouTube watch page loaded
+/// in a WebView (iOS fallback when InnerTube returns SABR-only
+/// responses). Extraction only — the page is never shown and its
+/// player never plays; playback uses Musyn's own player.
+class WebViewStreamExtraction {
+  const WebViewStreamExtraction({
+    this.hlsUrl,
+    this.muxedUrl,
+    this.height = 0,
+    this.container = 'mp4',
+    this.detail = '',
+  });
+
+  final Uri? hlsUrl;
+  final Uri? muxedUrl;
+  final int height;
+  final String container;
+
+  /// Diagnostic detail (host, playability status, streamingData
+  /// keys) shown when extraction finds nothing playable.
+  final String detail;
+
+  bool get hasStream => hlsUrl != null || muxedUrl != null;
+}
+
+/// Parses the JSON string returned by the WebView extraction script.
+/// Tolerates the value arriving as a JSON string, an already-decoded
+/// map, or garbage. Pure, for unit tests.
+WebViewStreamExtraction parseWebViewExtraction(Object? raw) {
+  Object? decoded = raw;
+  if (raw is String) {
+    var text = raw.trim();
+    // Some platforms return the JS string JSON-encoded twice.
+    if (text.startsWith('"') && text.endsWith('"')) {
+      try {
+        final inner = jsonDecode(text);
+        if (inner is String) text = inner;
+      } catch (_) {}
+    }
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {
+      return WebViewStreamExtraction(detail: 'unparseable JS result');
+    }
+  }
+  if (decoded is! Map) {
+    return const WebViewStreamExtraction(detail: 'empty JS result');
+  }
+  Uri? usableUrl(Object? value) {
+    if (value is! String || value.isEmpty) return null;
+    final url = Uri.tryParse(value);
+    return (url != null && url.hasScheme && url.host.isNotEmpty)
+        ? url
+        : null;
+  }
+
+  final mime = decoded['mime']?.toString() ?? '';
+  final detailParts = <String>[
+    if (decoded['host'] != null) '${decoded['host']}',
+    if (decoded['status'] != null) '${decoded['status']}',
+    if (decoded['keys'] is List)
+      'keys: ${(decoded['keys'] as List).join(',')}',
+    if (decoded['fetchKeys'] is List)
+      'fetchKeys: ${(decoded['fetchKeys'] as List).join(',')}',
+    if (decoded['error'] != null) '${decoded['error']}',
+  ];
+  var detail = detailParts.join(' ');
+  if (detail.length > 110) detail = '${detail.substring(0, 110)}…';
+  return WebViewStreamExtraction(
+    hlsUrl: usableUrl(decoded['hls']),
+    muxedUrl: usableUrl(decoded['muxed']),
+    height: (decoded['height'] as num?)?.toInt() ?? 0,
+    container: mime.contains('webm') ? 'webm' : 'mp4',
+    detail: detail,
+  );
+}
+
+/// Page-provided WebView extractor: loads the watch page offscreen
+/// and returns extracted stream URLs, appending diagnostics to
+/// [errors]. Supplied by the player page on iOS (WKWebView needs a
+/// view hierarchy); null elsewhere.
+typedef WebViewStreamExtractor =
+    Future<WebViewStreamExtraction?> Function(
+      String videoId,
+      List<String> errors,
+    );
+
 /// Filesystem-safe file name for a downloaded video. The video id is always
 /// appended so two videos with the same title never collide.
 String sanitizeVideoFileName(String title, String videoId, String extension) {
@@ -754,7 +853,10 @@ class VideoDownloadService {
   /// IOS HLS, then the generic client chain. Android: NewPipe,
   /// then the chain. Resolution failures are collected in
   /// [lastPlaybackResolveErrors].
-  Stream<ResolvedVideoStream> playbackCandidates(String videoId) async* {
+  Stream<ResolvedVideoStream> playbackCandidates(
+    String videoId, {
+    WebViewStreamExtractor? webViewExtractor,
+  }) async* {
     final errors = <String>[];
     lastPlaybackResolveErrors = errors;
     final seenUrls = <String>{};
@@ -807,6 +909,26 @@ class VideoDownloadService {
           yield viaHls;
         }
       }
+      // InnerTube on this IP/session may return SABR-only responses
+      // (playability OK, no hlsManifestUrl, no direct formats) even
+      // though the same requests work elsewhere. A real browser
+      // session (WKWebView, offscreen, extraction only — never shown,
+      // never plays, so no ads and no embedded player) carries the
+      // cookies/BotGuard session YouTube expects and its
+      // ytInitialPlayerResponse usually contains an HLS manifest
+      // under an iPhone Safari identity.
+      if (webViewExtractor != null) {
+        final viaWebView = await _resolveViaWebView(
+          videoId,
+          webViewExtractor,
+          errors,
+        );
+        if (viaWebView != null &&
+            seenUrls.add(viaWebView.option.url.toString())) {
+          yielded++;
+          yield viaWebView;
+        }
+      }
     }
 
     for (final client in videoPlaybackClients(ios: isIos)) {
@@ -842,7 +964,16 @@ class VideoDownloadService {
           sourceLabel: streamSourceLabel(clientName, selected),
         );
       } catch (error) {
-        errors.add('$clientName: $error');
+        // youtube_explode_dart HEADs the first stream URL inside
+        // getManifest; ciphered/SABR formats have empty URLs, so it
+        // throws "No host specified in URI" before our hostless
+        // guard in _optionsFromManifest ever runs. Report it as
+        // no-stream and continue the chain.
+        errors.add(
+          error.toString().contains('No host specified')
+              ? '$clientName: no stream (ciphered)'
+              : '$clientName: $error',
+        );
         logger.log('Video manifest via $clientName failed for $videoId: '
             '$error');
       }
@@ -928,6 +1059,56 @@ class VideoDownloadService {
         'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
         '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
   };
+
+  /// Validates a WebView-extracted stream and wraps it as a
+  /// candidate. HLS preferred; direct muxed as fallback.
+  Future<ResolvedVideoStream?> _resolveViaWebView(
+    String videoId,
+    WebViewStreamExtractor extractor,
+    List<String> errors,
+  ) async {
+    try {
+      final extraction = await extractor(videoId, errors)
+          .timeout(const Duration(seconds: 20));
+      if (extraction == null || !extraction.hasStream) {
+        errors.add(
+          'WEBVIEW HLS: no stream'
+          '${extraction == null || extraction.detail.isEmpty ? '' : ' (${extraction.detail})'}',
+        );
+        return null;
+      }
+      final isHls = extraction.hlsUrl != null;
+      final option = VideoStreamOption(
+        url: extraction.hlsUrl ?? extraction.muxedUrl!,
+        width: extraction.height * 16 ~/ 9,
+        height: extraction.height,
+        container: isHls ? 'm3u8' : extraction.container,
+        qualityLabel: isHls
+            ? 'HLS'
+            : (extraction.height > 0 ? '${extraction.height}p' : ''),
+        sizeBytes: 0,
+        bitrateKbps: 0,
+        isHls: isHls,
+      );
+      final status = await _validateStreamUrl(option, const {});
+      if (status != null) {
+        errors.add('WEBVIEW ${isHls ? 'HLS' : 'MP4'}: HTTP $status');
+        return null;
+      }
+      logger.log(
+        'Video stream via WEBVIEW ${isHls ? 'HLS' : 'muxed'} for $videoId',
+      );
+      return ResolvedVideoStream(
+        option: option,
+        headers: const {},
+        sourceLabel: isHls ? 'WEBVIEW HLS' : 'WEBVIEW MP4',
+      );
+    } catch (error) {
+      errors.add('WEBVIEW HLS: $error');
+      logger.log('WebView extraction failed for $videoId: $error');
+      return null;
+    }
+  }
 
   /// iOS playback resolution: asks the Apple InnerTube clients
   /// (VISIONOS, then IOS) directly for their HLS master manifest and
@@ -1037,8 +1218,11 @@ class VideoDownloadService {
             status = playability['status'];
           }
         }
+        final keys = decoded is Map
+            ? streamingDataKeysSummary(decoded)
+            : 'keys: none';
         errors.add('$clientName HLS: no manifest'
-            '${status == null ? '' : ' ($status)'}');
+            '${status == null ? '' : ' ($status)'} $keys');
         logger.log('iOS HLS via $clientName for $videoId: '
             'no HLS manifest in player response ($status)');
         return null;
