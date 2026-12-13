@@ -22,8 +22,8 @@ configure<ApplicationExtension> {
         applicationId = "com.vorynlabs.musyn"
         minSdk = flutter.minSdkVersion
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.5.4"
+        versionCode = 29
+        versionName = "0.5.5"
     }
 
     buildTypes {
