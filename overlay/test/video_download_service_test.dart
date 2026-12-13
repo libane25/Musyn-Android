@@ -464,6 +464,45 @@ void main() {
       expect(none.visitorData, isNull);
     });
 
+    test('streamingDataKeysSummary reports SABR-only keys', () {
+      expect(
+        streamingDataKeysSummary({
+          'streamingData': {
+            'serverAbrStreamingUrl': 'https://example.com/sabr',
+            'adaptiveFormats': [],
+          },
+        }),
+        'keys: serverAbrStreamingUrl,adaptiveFormats',
+      );
+      expect(streamingDataKeysSummary(const {}), 'keys: none');
+    });
+
+    test('parseWebViewExtraction reads HLS from JS JSON string', () {
+      final result = parseWebViewExtraction(
+        '{"host":"m.youtube.com","status":"OK",'
+        '"keys":["hlsManifestUrl","formats"],'
+        '"hls":"https://example.com/playlist/index.m3u8"}',
+      );
+      expect(result.hlsUrl?.host, 'example.com');
+      expect(result.hasStream, isTrue);
+      expect(result.detail, contains('m.youtube.com'));
+    });
+
+    test('parseWebViewExtraction reads muxed and rejects hostless', () {
+      final muxed = parseWebViewExtraction({
+        'muxed': 'https://example.com/videoplayback',
+        'height': 360,
+        'mime': 'video/mp4; codecs="avc1"',
+      });
+      expect(muxed.muxedUrl, isNotNull);
+      expect(muxed.height, 360);
+      expect(muxed.container, 'mp4');
+      final hostless = parseWebViewExtraction({'hls': '/relative.m3u8'});
+      expect(hostless.hasStream, isFalse);
+      expect(parseWebViewExtraction('garbage').hasStream, isFalse);
+      expect(parseWebViewExtraction(null).hasStream, isFalse);
+    });
+
     test('isHlsOption detects HLS by flag, container and URL', () {
       expect(isHlsOption(option(height: 720, container: 'm3u8')), isTrue);
       expect(isHlsOption(option(height: 720, isHls: true)), isTrue);
