@@ -10,6 +10,7 @@ import 'package:musyn/services/video_download_service.dart';
 import 'package:musyn/theme/app_themes.dart';
 import 'package:musyn/widgets/video_download_sheet.dart';
 import 'package:video_player/video_player.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 /// Plays one YouTube video, streamed directly from YouTube's CDN or from
 /// the offline download when one exists. Music playback is paused as soon
@@ -64,6 +65,14 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
   Duration _lastKnownPosition = Duration.zero;
   bool _handoffInProgress = false;
   bool _audioPrimed = false;
+
+  /// Offscreen WKWebView used only to extract stream URLs on iOS
+  /// when InnerTube returns SABR-only responses. Hosted 2x2 and
+  /// invisible during loading; the page is never shown and its
+  /// player never plays (WKWebView requires a user action for media
+  /// playback by default, and the script pauses/mutes any video
+  /// element), so there are no ads and no embedded player UI.
+  WebViewController? _extractionController;
 
   /// Last rebuild-relevant controller state, to avoid setState storms:
   /// the controller notifies many times per second while playing.
@@ -127,6 +136,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     _loadToken++;
     _hideControlsTimer?.cancel();
     _backgroundHandoffTimer?.cancel();
+    _extractionController = null;
     _controller?.removeListener(_onControllerChanged);
     unawaited(_controller?.dispose() ?? Future<void>.value());
     if (_fullscreen) unawaited(_restoreSystemUi());
@@ -211,6 +221,9 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     final failures = <String>[];
     await for (final resolved in _service.playbackCandidates(
       widget.video.id,
+      webViewExtractor: (!Platform.isIOS)
+          ? null
+          : (videoId, errors) => _extractViaWebView(videoId, errors),
     )) {
       if (!mounted || token != _loadToken) return;
       final label = resolved.sourceLabel.isEmpty
@@ -266,6 +279,137 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
       ].join('\n'),
     );
   }
+
+  /// Loads the watch page in an offscreen WKWebView (iPhone Safari
+  /// identity, so YouTube serves the mobile player response) and
+  /// extracts hlsManifestUrl / direct muxed URL from
+  /// ytInitialPlayerResponse, falling back to a page-context
+  /// InnerTube player fetch (carries the browser session cookies and
+  /// visitorData). Polls for ~15s. EU consent: a SOCS cookie is set
+  /// before loading (same approach as yt-dlp) and a consent redirect
+  /// is handled by clicking "Reject all" if it still appears.
+  Future<WebViewStreamExtraction?> _extractViaWebView(
+    String videoId,
+    List<String> errors,
+  ) async {
+    if (!RegExp(r'^[A-Za-z0-9_-]{6,20}$').hasMatch(videoId)) return null;
+    final controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setUserAgent(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) '
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 '
+        'Mobile/15E148 Safari/604.1',
+      );
+    if (!mounted) return null;
+    setState(() => _extractionController = controller);
+    try {
+      try {
+        await WebViewCookieManager().setCookie(
+          const WebViewCookie(
+            name: 'SOCS',
+            value: 'CAESEwgDEgk2NjM2NjM2NjQaAmVuIAEaBgiA_LyaBg',
+            domain: '.youtube.com',
+            path: '/',
+          ),
+        );
+      } catch (_) {}
+      await controller.loadRequest(
+        Uri.parse('https://m.youtube.com/watch?v=$videoId'),
+      );
+      final script = _extractionScript(videoId);
+      WebViewStreamExtraction? last;
+      for (var attempt = 0; attempt < 30; attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        if (!mounted) return null;
+        try {
+          final raw = await controller.runJavaScriptReturningResult(script);
+          last = parseWebViewExtraction(raw);
+          if (last.hasStream) return last;
+          if (last.detail.contains('consent')) {
+            await controller.runJavaScript(
+              "var b=[...document.querySelectorAll('button')]"
+              ".find(e=>/reject all/i.test(e.textContent||''));"
+              "if(b)b.click();",
+            );
+          }
+        } catch (error) {
+          logger.log('WebView extraction poll failed: $error');
+        }
+      }
+      return last;
+    } finally {
+      try {
+        await controller.loadRequest(Uri.parse('about:blank'));
+      } catch (_) {}
+      if (mounted && identical(_extractionController, controller)) {
+        setState(() => _extractionController = null);
+      }
+    }
+  }
+
+  String _extractionScript(String videoId) => '''
+(function(){
+  try {
+    var out = {host: location.host};
+    var v = document.querySelector('video');
+    if (v) { try { v.pause(); v.muted = true; } catch (e) {} }
+    if (location.host.indexOf('consent') === 0) {
+      out.error = 'consent page';
+      return JSON.stringify(out);
+    }
+    function collect(pr, prefix) {
+      if (!pr) return;
+      if (pr.playabilityStatus) out.status = pr.playabilityStatus.status;
+      var sd = pr.streamingData;
+      if (!sd) return;
+      out[prefix + 'keys'] = Object.keys(sd);
+      if (sd.hlsManifestUrl) out.hls = sd.hlsManifestUrl;
+      var fmts = (sd.formats || []).filter(function(f){ return f.url; });
+      fmts.sort(function(a, b){ return (b.height||0) - (a.height||0); });
+      if (fmts.length && !out.muxed) {
+        out.muxed = fmts[0].url;
+        out.height = fmts[0].height || 0;
+        out.mime = fmts[0].mimeType || '';
+      }
+    }
+    collect(window.ytInitialPlayerResponse, '');
+    if (!out.hls && !out.muxed) {
+      if (!window.__musynFetch) {
+        window.__musynFetch = 'pending';
+        var cfg = (window.ytcfg && window.ytcfg.data_) || {};
+        var client = {
+          clientName: 'IOS', clientVersion: '21.26.4',
+          deviceMake: 'Apple', deviceModel: 'iPhone16,2',
+          osName: 'iOS', osVersion: '18.5.22F76',
+          hl: 'en', gl: 'SE'
+        };
+        if (cfg.VISITOR_DATA) client.visitorData = cfg.VISITOR_DATA;
+        fetch('/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Youtube-Client-Name': '5',
+            'X-Youtube-Client-Version': '21.26.4'
+          },
+          body: JSON.stringify({
+            context: {client: client},
+            videoId: '$videoId',
+            contentCheckOk: true, racyCheckOk: true
+          })
+        }).then(function(r){ return r.json(); })
+          .then(function(j){ window.__musynFetch = j; })
+          .catch(function(e){ window.__musynFetch = {error: String(e)}; });
+      } else if (typeof window.__musynFetch === 'object') {
+        collect(window.__musynFetch, 'fetch');
+        if (window.__musynFetch.error) out.error = window.__musynFetch.error;
+      }
+    }
+    return JSON.stringify(out);
+  } catch (e) {
+    return JSON.stringify({host: location.host, error: String(e)});
+  }
+})()
+''';
 
   void _onControllerChanged() {
     if (!mounted) return;
@@ -669,6 +813,19 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
               onDoubleTap: () => unawaited(_togglePlayPause()),
               child: const SizedBox.expand(),
             ),
+            if (_extractionController != null)
+              Positioned(
+                left: 0,
+                top: 0,
+                width: 2,
+                height: 2,
+                child: Opacity(
+                  opacity: 0.01,
+                  child: IgnorePointer(
+                    child: WebViewWidget(controller: _extractionController!),
+                  ),
+                ),
+              ),
             if (_loading || (value?.isBuffering ?? false))
               const Center(child: CupertinoActivityIndicator(radius: 16)),
             if (_error != null) _errorOverlay(),
